@@ -1,6 +1,7 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { SummonerProfileData } from './riot';
+import type { LeaderboardItem, LeaderboardStats, SummonerProfileData } from './riot';
 
 // ── Cache Configuration ──
 // Cache expires after 30 minutes. Users can force-refresh anytime via the update button.
@@ -15,13 +16,18 @@ export interface CachedSummonerData {
 }
 
 /**
- * Generate a filesystem-safe cache key from server + Riot ID.
+ * Generate a collision-free, filesystem-safe cache key from server + Riot ID + locale.
+ * Appends a short SHA-256 hash so non-ASCII IDs (Chinese/Korean/Japanese) never collide.
  */
 function getCacheKey(server: string, gameName: string, tagLine: string, locale: string): string {
-  const normalized = `${server}_${gameName}_${tagLine}_${locale}`
+  const rawIdentity = `${server}:${gameName}:${tagLine}:${locale}`.toLowerCase();
+  const hash = crypto.createHash('sha256').update(rawIdentity).digest('hex').slice(0, 12);
+  const safePrefix = `${server}_${gameName}_${tagLine}_${locale}`
     .toLowerCase()
-    .replace(/[^a-z0-9_\-]/g, '_');
-  return normalized;
+    .replace(/[^a-z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .slice(0, 48);
+  return `${safePrefix}_${hash}`;
 }
 
 /**
@@ -103,14 +109,8 @@ export interface CachedLeaderboardData {
   server: string;
   tier: string;
   page: number;
-  entries: any[];
-  stats?: {
-    challengerCutoffLP: number;
-    challengerCount: number;
-    grandmasterCutoffLP: number;
-    grandmasterCount: number;
-    totalServerSummoners: number;
-  };
+  entries: LeaderboardItem[];
+  stats?: LeaderboardStats;
   lastUpdated: string; // ISO timestamp
 }
 
@@ -121,7 +121,7 @@ function ensureLeaderboardCacheDir(): void {
 }
 
 function getLeaderboardCachePath(server: string, tier: string, page: number = 1): string {
-  const key = `${server}_${tier}_p${page}`.toLowerCase().replace(/[^a-z0-9_\-]/g, '_');
+  const key = `${server}_${tier}_p${page}`.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
   return path.join(LEADERBOARD_CACHE_DIR, `${key}.json`);
 }
 
@@ -165,8 +165,8 @@ export function setCachedLeaderboardData(
   server: string,
   tier: string,
   page: number = 1,
-  entries: any[],
-  stats?: any
+  entries: LeaderboardItem[],
+  stats?: LeaderboardStats
 ): string {
   ensureLeaderboardCacheDir();
 
@@ -198,7 +198,7 @@ function ensureAccountCacheDir(): void {
 
 export function getAccountCache(puuid: string): { gameName: string; tagLine: string } | null {
   if (!puuid || puuid.startsWith('mock_')) return null;
-  const filePath = path.join(ACCOUNT_CACHE_DIR, `${puuid.replace(/[^a-zA-Z0-9_\-]/g, '_')}.json`);
+  const filePath = path.join(ACCOUNT_CACHE_DIR, `${puuid.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`);
   try {
     if (!fs.existsSync(filePath)) return null;
     const raw = fs.readFileSync(filePath, 'utf-8');
@@ -211,7 +211,7 @@ export function getAccountCache(puuid: string): { gameName: string; tagLine: str
 export function setAccountCache(puuid: string, gameName: string, tagLine: string): void {
   if (!puuid || puuid.startsWith('mock_') || !gameName) return;
   ensureAccountCacheDir();
-  const filePath = path.join(ACCOUNT_CACHE_DIR, `${puuid.replace(/[^a-zA-Z0-9_\-]/g, '_')}.json`);
+  const filePath = path.join(ACCOUNT_CACHE_DIR, `${puuid.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`);
   try {
     fs.writeFileSync(filePath, JSON.stringify({ gameName, tagLine }), 'utf-8');
   } catch (err) {
@@ -237,18 +237,33 @@ function ensureApexHistoryDir(): void {
   }
 }
 
+/**
+ * Read existing apex cutoff history for a server without mutating it.
+ */
+export function getApexHistory(server: string): ApexHistoryRecord | null {
+  const safeServer = server.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  const filePath = path.join(APEX_HISTORY_DIR, `${safeServer}.json`);
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as ApexHistoryRecord;
+  } catch {
+    return null;
+  }
+}
+
 export function updateApexHistory(
   server: string,
   currentChalLP: number,
   currentGmLp: number
 ): { chalDiff: number; gmDiff: number } {
   ensureApexHistoryDir();
-  const filePath = path.join(APEX_HISTORY_DIR, `${server.toLowerCase()}.json`);
+  const safeServer = server.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  const filePath = path.join(APEX_HISTORY_DIR, `${safeServer}.json`);
   const today = new Date().toISOString().split('T')[0];
 
   try {
-    let chalDiff = -6;
-    let gmDiff = -10;
+    let chalDiff = 0;
+    let gmDiff = 0;
 
     if (fs.existsSync(filePath)) {
       const record: ApexHistoryRecord = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
@@ -276,8 +291,8 @@ export function updateApexHistory(
         lastDate: today,
         challengerCutoffLP: currentChalLP,
         grandmasterCutoffLP: currentGmLp,
-        prevChallengerCutoffLP: currentChalLP + 6, // baseline reference
-        prevGrandmasterCutoffLP: currentGmLp + 10,
+        prevChallengerCutoffLP: currentChalLP,
+        prevGrandmasterCutoffLP: currentGmLp,
       };
       fs.writeFileSync(filePath, JSON.stringify(record), 'utf-8');
     }
@@ -285,8 +300,6 @@ export function updateApexHistory(
     return { chalDiff, gmDiff };
   } catch (err) {
     console.warn('Apex history update error:', err);
-    return { chalDiff: -6, gmDiff: -10 };
+    return { chalDiff: 0, gmDiff: 0 };
   }
 }
-
-

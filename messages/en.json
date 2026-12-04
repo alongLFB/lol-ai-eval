@@ -67,6 +67,7 @@
     "matches": "Matches",
     "matchCount": "{count}M",
     "matchCountLong": "{count} Matches",
+    "remakeCount": "{count} Remake",
     "overview": "Recent Matches (Last {count})",
     "winRate": "Win Rate",
     "winsLosses": "{wins}W {losses}L ({winRate}% WR)",
@@ -140,6 +141,7 @@
     "aiAnalyzeMatch": "AI Review Match",
     "analyzingMatch": "AI is generating review...",
     "aiReviewTitle": "AI Match Review",
+    "aiReviewFailed": "Failed to generate review. Please try again.",
     "shareReview": "Save & Share",
     "winStreak": "Win Streak"
   },
@@ -201,6 +203,9 @@
     "serverSummonersInfo": "There are currently {total} summoners in Summoner's Rift",
     "clearSearch": "Clear search",
     "viewProfile": "View Profile",
+    "podiumTitle": "SERVER APEX SUMMIT // TOP 3",
+    "viewKingOracle": "🏆 View #1 Oracle",
+    "viewOracle": "View Oracle",
     "empty": "No leaderboard data available for this tier"
   },
   "switchLanguage": "Switch to Chinese"

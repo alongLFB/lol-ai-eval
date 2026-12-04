@@ -1,4 +1,5 @@
-import { getAccountCache, setAccountCache, updateApexHistory } from './cache';
+import { getAccountCache, getApexHistory, setAccountCache, updateApexHistory } from './cache';
+import { isRemakeMatch } from './utils';
 
 export interface RiotAccount {
   puuid: string;
@@ -49,6 +50,7 @@ export interface ParticipantDto {
   item4: number;
   item5: number;
   item6: number;
+  item7?: number;
   totalDamageDealtToChampions: number;
   totalDamageTaken: number;
   goldEarned: number;
@@ -202,6 +204,90 @@ export interface SummonerProfileData {
   winStreak?: number;
 }
 
+// ── Raw Remake Detection ──
+function detectRawRemake(participant: ParticipantDto, gameDuration: number): boolean {
+  return Boolean(participant.gameEndedInEarlySurrender && gameDuration < 300) || gameDuration < 270;
+}
+
+// ── Concurrency Pool Utility ──
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const current = nextIndex++;
+      results[current] = await worker(items[current], current);
+    }
+  });
+
+  await Promise.all(runners);
+  return results;
+}
+
+// ── Bounded In-Memory TTL Caches ──
+const MEMORY_CACHE_MAX_SIZE = 2000;
+const RANK_CACHE_TTL_MS = 5 * 60 * 1000;
+const ICON_CACHE_TTL_MS = 15 * 60 * 1000;
+const PATCH_CACHE_TTL_MS = 60 * 60 * 1000;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const rankMemoryCache = new Map<string, CacheEntry<PlayerRankInfo>>();
+const iconMemoryCache = new Map<string, CacheEntry<number>>();
+let cachedPatch: CacheEntry<string> | null = null;
+
+function setBoundedCache<T>(map: Map<string, CacheEntry<T>>, key: string, value: T, ttlMs: number) {
+  if (map.size >= MEMORY_CACHE_MAX_SIZE) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
+  }
+  map.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
+
+function getBoundedCache<T>(map: Map<string, CacheEntry<T>>, key: string): T | null {
+  const entry = map.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    map.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+async function getLatestPatch(): Promise<string> {
+  if (cachedPatch && Date.now() < cachedPatch.expiresAt) {
+    return cachedPatch.value;
+  }
+
+  let latestPatch = cachedPatch?.value || '16.13.1';
+  try {
+    const versionsRes = await fetch('https://ddragon.leagueoflegends.com/api/versions.json', {
+      signal: AbortSignal.timeout(8000),
+    });
+    if (versionsRes.ok) {
+      const versions = (await versionsRes.json()) as string[];
+      if (versions[0]) {
+        latestPatch = versions[0];
+        cachedPatch = { value: latestPatch, expiresAt: Date.now() + PATCH_CACHE_TTL_MS };
+      }
+    }
+  } catch (e) {
+    console.warn('Failed to fetch ddragon versions, using fallback:', e);
+  }
+  return latestPatch;
+}
+
 // ── Queue ID to name mapping ──
 function getQueueName(queueId: number): string {
   const map: Record<number, string> = {
@@ -237,7 +323,7 @@ function calcMVPScore(p: ParticipantDto, teamKills: number): number {
 }
 
 // ── Server routing ──
-function getRouting(server: string) {
+export function getRouting(server: string) {
   switch (server.toUpperCase()) {
     case 'EUW': return { region: 'europe', matchRegion: 'europe', platform: 'euw1' };
     case 'ME': return { region: 'europe', matchRegion: 'europe', platform: 'me1' };
@@ -248,9 +334,9 @@ function getRouting(server: string) {
   }
 }
 
-const fetchRiot = async (url: string, retries: number = 3): Promise<any> => {
+async function fetchRiot<T>(url: string, retries: number = 3): Promise<T> {
   const apiKey = process.env.RIOT_API_KEY;
-  if (!apiKey) throw new Error("RIOT_API_KEY is not configured");
+  if (!apiKey) throw new Error('RIOT_API_KEY is not configured');
 
   const res = await fetch(url, {
     headers: { 'X-Riot-Token': apiKey },
@@ -260,99 +346,65 @@ const fetchRiot = async (url: string, retries: number = 3): Promise<any> => {
   if (!res.ok) {
     if (res.status === 429 && retries > 0) {
       const retryAfterHeader = res.headers.get('Retry-After');
-      const waitMs = retryAfterHeader ? parseInt(retryAfterHeader, 10) * 1000 : 1500;
+      const parsedSeconds = retryAfterHeader ? parseInt(retryAfterHeader, 10) : NaN;
+      const waitMs = Number.isFinite(parsedSeconds) && parsedSeconds > 0 ? parsedSeconds * 1000 : 1500;
       await new Promise((r) => setTimeout(r, waitMs));
-      return fetchRiot(url, retries - 1);
+      return fetchRiot<T>(url, retries - 1);
     }
-    if (res.status === 429) throw new Error("Riot API limit exceeded (429)");
-    if (res.status === 404) throw new Error("Player or match not found (404)");
-    if (res.status === 403) throw new Error("Riot API Key is invalid or expired (403)");
+    if (res.status === 429) throw new Error('Riot API limit exceeded (429)');
+    if (res.status === 404) throw new Error('Player or match not found (404)');
+    if (res.status === 403) throw new Error('Riot API Key is invalid or expired (403)');
     throw new Error(`Riot API Error: ${res.status}`);
   }
 
-  return res.json();
-};
-
+  return res.json() as Promise<T>;
+}
 
 // ── Calculate ladder percentile and absolute rank number ──
 function calculateLadderStats(tier: string, rank: string, lp: number, server: string) {
   if (!tier || tier === 'UNRANKED') return { percent: 'N/A', rank: 'N/A' };
-  
+
   const tierWeights: Record<string, number> = {
-    'CHALLENGER': 9, 'GRANDMASTER': 8, 'MASTER': 7, 'DIAMOND': 6,
-    'EMERALD': 5, 'PLATINUM': 4, 'GOLD': 3, 'SILVER': 2, 'BRONZE': 1, 'IRON': 0
+    CHALLENGER: 9, GRANDMASTER: 8, MASTER: 7, DIAMOND: 6,
+    EMERALD: 5, PLATINUM: 4, GOLD: 3, SILVER: 2, BRONZE: 1, IRON: 0,
   };
-  
+
   const rankWeights: Record<string, number> = {
-    'IV': 0, 'III': 1, 'II': 2, 'I': 3
+    IV: 0, III: 1, II: 2, I: 3,
   };
-  
+
   const tierVal = tierWeights[tier.toUpperCase()] ?? 0;
   const rankVal = rankWeights[rank.toUpperCase()] ?? 0;
-  
+
   let rating = 0;
   const isApex = ['MASTER', 'GRANDMASTER', 'CHALLENGER'].includes(tier.toUpperCase());
   if (isApex) {
-    // For apex tiers, rating starts at 28 (Master 0 LP) and scales infinitely with LP (100 LP = 1 rating unit)
     rating = 28 + lp / 100;
   } else {
-    // For Iron-Diamond, rating is 0 to 28
     const baseRating = tierVal * 4 + rankVal;
     const lpFraction = Math.min(lp, 100) / 100;
     rating = baseRating + lpFraction;
   }
 
-  // Real rank distribution milestones (percentage of active players at/above this rank)
   const MILESTONES: Record<number, number> = {
-    36: 0.02, // Challenger (~800 LP)
-    35: 0.03, // (~700 LP)
-    34: 0.04, // (~600 LP)
-    33: 0.05, // (~500 LP)
-    32: 0.06, // GM (~400 LP)
-    31: 0.15, // (~300 LP)
-    30: 0.25, // (~200 LP)
-    29: 0.45, // (~100 LP)
-    28: 0.8,  // Master (0 LP)
-    27: 1.5,  // Diamond I
-    26: 2.2,  // Diamond II
-    25: 3.0,  // Diamond III
-    24: 4.0,  // Diamond IV
-    23: 6.0,  // Emerald I
-    22: 9.9,  // Emerald II
-    21: 13.6, // Emerald III
-    20: 18.0, // Emerald IV
-    19: 22.0, // Platinum I
-    18: 26.0, // Platinum II
-    17: 31.0, // Platinum III
-    16: 36.0, // Platinum IV
-    15: 42.0, // Gold I
-    14: 47.0, // Gold II
-    13: 52.0, // Gold III
-    12: 58.0, // Gold IV
-    11: 65.0, // Silver I
-    10: 70.0, // Silver II
-    9: 74.5,  // Silver III
-    8: 78.0,  // Silver IV
-    7: 82.0,  // Bronze I
-    6: 85.0,  // Bronze II
-    5: 89.0,  // Bronze III
-    4: 93.0,  // Bronze IV
-    3: 95.0,  // Iron I
-    2: 97.0,  // Iron II
-    1: 98.5,  // Iron III
-    0: 99.9,  // Iron IV
+    36: 0.02, 35: 0.03, 34: 0.04, 33: 0.05, 32: 0.06,
+    31: 0.15, 30: 0.25, 29: 0.45, 28: 0.8, 27: 1.5,
+    26: 2.2, 25: 3.0, 24: 4.0, 23: 6.0, 22: 9.9,
+    21: 13.6, 20: 18.0, 19: 22.0, 18: 26.0, 17: 31.0,
+    16: 36.0, 15: 42.0, 14: 47.0, 13: 52.0, 12: 58.0,
+    11: 65.0, 10: 70.0, 9: 74.5, 8: 78.0, 7: 82.0,
+    6: 85.0, 5: 89.0, 4: 93.0, 3: 95.0, 2: 97.0,
+    1: 98.5, 0: 99.9,
   };
 
   let roundedPercent = 0.01;
 
   if (rating >= 36) {
-    // Beyond 800 LP, cap the percentage to top 0.01%
     roundedPercent = 0.01;
   } else {
     const lowerKey = Math.floor(rating);
     const upperKey = lowerKey + 1;
 
-    // Use 99.9 for anything below 0 (shouldn't happen), and 0.01 for anything above 36
     const lowerPercent = MILESTONES[lowerKey] ?? (lowerKey >= 36 ? 0.01 : 99.9);
     const upperPercent = MILESTONES[upperKey] ?? (upperKey >= 36 ? 0.01 : 99.9);
 
@@ -361,25 +413,15 @@ function calculateLadderStats(tier: string, rank: string, lp: number, server: st
     roundedPercent = parseFloat(Math.max(percentVal, 0.01).toFixed(2));
   }
 
-  // Exact server sizes for active ranked player pool to match OP.GG absolute ranks
   const serverSizes: Record<string, number> = {
-    'EUW': 3081926,
-    'EUNE': 1420000,
-    'NA': 1650000,
-    'KR': 3820000,
-    'ME': 220000,
-    'TW': 1200000,
-    'JP': 120000,
-    'BR': 1250000,
-    'LAS': 720000,
-    'LAN': 630000,
-    'OCE': 220000,
+    EUW: 3081926, EUNE: 1420000, NA: 1650000, KR: 3820000,
+    ME: 220000, TW: 1200000, JP: 120000, BR: 1250000,
+    LAS: 720000, LAN: 630000, OCE: 220000,
   };
 
-  
   const serverSize = serverSizes[server.toUpperCase()] ?? 1500000;
-  const absoluteRankVal = Math.round((roundedPercent / 100) * serverSize);
-  
+  const absoluteRankVal = Math.max(1, Math.round((roundedPercent / 100) * serverSize));
+
   return {
     percent: `${roundedPercent}%`,
     rank: absoluteRankVal.toLocaleString(),
@@ -398,7 +440,7 @@ function extractParticipant(p: ParticipantDto, gameDuration: number): EnrichedPa
     deaths: p.deaths,
     assists: p.assists,
     win: p.win,
-    items: [p.item0, p.item1, p.item2, p.item3, p.item4, p.item5, p.item6, (p as any).item7 || 0],
+    items: [p.item0, p.item1, p.item2, p.item3, p.item4, p.item5, p.item6, p.item7 || 0],
     totalDamageDealtToChampions: p.totalDamageDealtToChampions || 0,
     totalDamageTaken: p.totalDamageTaken || 0,
     goldEarned: p.goldEarned || 0,
@@ -419,97 +461,111 @@ function extractParticipant(p: ParticipantDto, gameDuration: number): EnrichedPa
   };
 }
 
+// ── Shared single-match fetcher & enricher ──
+async function fetchAndEnrichMatch(
+  matchRegion: string,
+  matchId: string,
+  puuid: string
+): Promise<EnrichedMatchData | null> {
+  try {
+    const matchUrl = `https://${matchRegion}.api.riotgames.com/lol/match/v5/matches/${matchId}`;
+    const matchData = await fetchRiot<MatchDto>(matchUrl);
+    const participant = matchData.info.participants.find((p) => p.puuid === puuid);
+
+    if (!participant) return null;
+
+    const durationMin = matchData.info.gameDuration / 60;
+    const cs = (participant.totalMinionsKilled || 0) + (participant.neutralMinionsKilled || 0);
+
+    const teamParticipants = matchData.info.participants.filter((p) => p.teamId === participant.teamId);
+    const teamKills = teamParticipants.reduce((sum, p) => sum + p.kills, 0);
+    const killParticipation = teamKills > 0 ? (participant.kills + participant.assists) / teamKills : 0;
+
+    const mvpScores = teamParticipants.map((p) => ({
+      puuid: p.puuid,
+      score: calcMVPScore(p, teamKills),
+    }));
+    mvpScores.sort((a, b) => b.score - a.score);
+
+    const isRemake = detectRawRemake(participant, matchData.info.gameDuration);
+    const isMVP = !isRemake && participant.win && mvpScores[0]?.puuid === participant.puuid;
+
+    const allParticipants = matchData.info.participants.map((p) =>
+      extractParticipant(p, matchData.info.gameDuration)
+    );
+
+    return {
+      matchId,
+      championName: participant.championName,
+      champLevel: participant.champLevel || 1,
+      kills: participant.kills,
+      deaths: participant.deaths,
+      assists: participant.assists,
+      win: participant.win,
+      isRemake,
+      damage: participant.totalDamageDealtToChampions,
+      gameDuration: matchData.info.gameDuration,
+      gameCreation: matchData.info.gameCreation,
+      queueId: matchData.info.queueId,
+      queueName: getQueueName(matchData.info.queueId),
+      items: [
+        participant.item0,
+        participant.item1,
+        participant.item2,
+        participant.item3,
+        participant.item4,
+        participant.item5,
+        participant.item6,
+        participant.item7 || 0,
+      ],
+      cs,
+      csPerMin: durationMin > 0 ? parseFloat((cs / durationMin).toFixed(1)) : 0,
+      visionScore: participant.visionScore || 0,
+      multikill: getMultikillLabel(participant),
+      killParticipation,
+      summoner1Id: participant.summoner1Id,
+      summoner2Id: participant.summoner2Id,
+      primaryRuneId: participant.perks?.styles?.[0]?.selections?.[0]?.perk || 0,
+      subStyleId: participant.perks?.styles?.[1]?.style || 0,
+      isMVP,
+      allParticipants,
+      goldEarned: participant.goldEarned || 0,
+      teamPosition: participant.teamPosition || '',
+    };
+  } catch (e) {
+    console.warn(`Failed to fetch match ${matchId}`, e);
+    return null;
+  }
+}
+
 export async function fetchSummonerData(gameName: string, tagLine: string, server: string): Promise<SummonerProfileData> {
   const { region, matchRegion, platform } = getRouting(server);
 
   try {
     // 1. Get PUUID
     const accountUrl = `https://${region}.api.riotgames.com/riot/account/v1/accounts/by-riot-id/${encodeURIComponent(gameName)}/${encodeURIComponent(tagLine)}`;
-    const account: RiotAccount = await fetchRiot(accountUrl);
+    const account = await fetchRiot<RiotAccount>(accountUrl);
 
-    // 2. Get Summoner
+    // 2-4. Fetch Summoner, League, Match IDs, and DDragon patch in parallel
     const summonerUrl = `https://${platform}.api.riotgames.com/lol/summoner/v4/summoners/by-puuid/${account.puuid}`;
-    const summoner: RiotSummoner = await fetchRiot(summonerUrl);
-
-    // 3. Get League
     const leagueUrl = `https://${platform}.api.riotgames.com/lol/league/v4/entries/by-puuid/${account.puuid}`;
-    const leagues: LeagueEntry[] = await fetchRiot(leagueUrl);
+    const matchIdsUrl = `https://${matchRegion}.api.riotgames.com/lol/match/v5/matches/by-puuid/${account.puuid}/ids?start=0&count=25`;
 
-    const soloQueue = leagues.find(l => l.queueType === 'RANKED_SOLO_5x5');
-    const flexQueue = leagues.find(l => l.queueType === 'RANKED_FLEX_SR');
+    const [summoner, leagues, matchIds, latestPatch] = await Promise.all([
+      fetchRiot<RiotSummoner>(summonerUrl),
+      fetchRiot<LeagueEntry[]>(leagueUrl),
+      fetchRiot<string[]>(matchIdsUrl),
+      getLatestPatch(),
+    ]);
+
+    const soloQueue = leagues.find((l) => l.queueType === 'RANKED_SOLO_5x5');
+    const flexQueue = leagues.find((l) => l.queueType === 'RANKED_FLEX_SR');
     const activeSolo = soloQueue || leagues[0];
 
-    // 4. Get Match IDs (last 25 to guarantee 20 valid ones)
-    const matchIdsUrl = `https://${matchRegion}.api.riotgames.com/lol/match/v5/matches/by-puuid/${account.puuid}/ids?start=0&count=25`;
-    const matchIds: string[] = await fetchRiot(matchIdsUrl);
-
-    // 5. Get Match Details (enriched)
-    const matchPromises = matchIds.map(async (matchId) => {
-      try {
-        const matchUrl = `https://${matchRegion}.api.riotgames.com/lol/match/v5/matches/${matchId}`;
-        const matchData: MatchDto = await fetchRiot(matchUrl);
-        const participant = matchData.info.participants.find(p => p.puuid === account.puuid);
-
-        if (!participant) return null;
-
-        const durationMin = matchData.info.gameDuration / 60;
-        const cs = (participant.totalMinionsKilled || 0) + (participant.neutralMinionsKilled || 0);
-
-        // Calculate team kills for kill participation
-        const teamParticipants = matchData.info.participants.filter(p => p.teamId === participant.teamId);
-        const teamKills = teamParticipants.reduce((sum, p) => sum + p.kills, 0);
-        const killParticipation = teamKills > 0 ? (participant.kills + participant.assists) / teamKills : 0;
-
-        // Calculate MVP (highest score on winning team, or highest on own team)
-        const mvpScores = teamParticipants.map(p => ({
-          puuid: p.puuid,
-          score: calcMVPScore(p, teamKills),
-        }));
-        mvpScores.sort((a, b) => b.score - a.score);
-        const isRemake = Boolean(participant.gameEndedInEarlySurrender && matchData.info.gameDuration < 300) || matchData.info.gameDuration < 240;
-        const isMVP = !isRemake && participant.win && mvpScores[0]?.puuid === participant.puuid;
-
-        // Extract all participants for detail view
-        const allParticipants = matchData.info.participants.map(p =>
-          extractParticipant(p, matchData.info.gameDuration)
-        );
-
-        return {
-          matchId,
-          championName: participant.championName,
-          champLevel: participant.champLevel || 1,
-          kills: participant.kills,
-          deaths: participant.deaths,
-          assists: participant.assists,
-          win: participant.win,
-          isRemake,
-          damage: participant.totalDamageDealtToChampions,
-          gameDuration: matchData.info.gameDuration,
-          gameCreation: matchData.info.gameCreation,
-          queueId: matchData.info.queueId,
-          queueName: getQueueName(matchData.info.queueId),
-          items: [participant.item0, participant.item1, participant.item2, participant.item3, participant.item4, participant.item5, participant.item6, (participant as any).item7 || 0],
-          cs,
-          csPerMin: durationMin > 0 ? parseFloat((cs / durationMin).toFixed(1)) : 0,
-          visionScore: participant.visionScore || 0,
-          multikill: getMultikillLabel(participant),
-          killParticipation,
-          summoner1Id: participant.summoner1Id,
-          summoner2Id: participant.summoner2Id,
-          primaryRuneId: participant.perks?.styles?.[0]?.selections?.[0]?.perk || 0,
-          subStyleId: participant.perks?.styles?.[1]?.style || 0,
-          isMVP,
-          allParticipants,
-          goldEarned: participant.goldEarned || 0,
-          teamPosition: participant.teamPosition || '',
-        } as EnrichedMatchData;
-      } catch (e) {
-        console.warn(`Failed to fetch match ${matchId}`, e);
-        return null;
-      }
-    });
-
-    const rawMatches = await Promise.all(matchPromises);
+    // 5. Get Match Details with bounded concurrency (avoids 25-req burst 429s)
+    const rawMatches = await mapWithConcurrency(matchIds, 8, (matchId) =>
+      fetchAndEnrichMatch(matchRegion, matchId, account.puuid)
+    );
     const validRawMatches = rawMatches.filter((m): m is EnrichedMatchData => m !== null);
     const recentMatches = validRawMatches.slice(0, 20);
 
@@ -517,7 +573,7 @@ export async function fetchSummonerData(gameName: string, tagLine: string, serve
     let winStreak = 0;
     let streakBroken = false;
     for (const m of validRawMatches) {
-      if (m.isRemake || m.gameDuration < 270) continue;
+      if (isRemakeMatch(m)) continue;
       if (m.win) {
         winStreak++;
       } else {
@@ -532,26 +588,24 @@ export async function fetchSummonerData(gameName: string, tagLine: string, serve
       while (!streakBroken && probeStart < MAX_PROBE) {
         try {
           const extraIdsUrl = `https://${matchRegion}.api.riotgames.com/lol/match/v5/matches/by-puuid/${account.puuid}/ids?start=${probeStart}&count=15`;
-          const extraIds: string[] = await fetchRiot(extraIdsUrl);
+          const extraIds = await fetchRiot<string[]>(extraIdsUrl);
           if (!extraIds || extraIds.length === 0) break;
 
-          const extraMatches = await Promise.all(
-            extraIds.map(async (mId) => {
-              try {
-                const mData: MatchDto = await fetchRiot(`https://${matchRegion}.api.riotgames.com/lol/match/v5/matches/${mId}`);
-                const p = mData.info.participants.find(x => x.puuid === account.puuid);
-                if (!p) return null;
-                const isRemake = Boolean(p.gameEndedInEarlySurrender && mData.info.gameDuration < 300) || mData.info.gameDuration < 240;
-                return { win: p.win, isRemake, gameDuration: mData.info.gameDuration };
-              } catch {
-                return null;
-              }
-            })
-          );
+          const extraMatches = await mapWithConcurrency(extraIds, 8, async (mId) => {
+            try {
+              const mData = await fetchRiot<MatchDto>(`https://${matchRegion}.api.riotgames.com/lol/match/v5/matches/${mId}`);
+              const p = mData.info.participants.find((x) => x.puuid === account.puuid);
+              if (!p) return null;
+              const isRemake = detectRawRemake(p, mData.info.gameDuration);
+              return { win: p.win, isRemake, gameDuration: mData.info.gameDuration };
+            } catch {
+              return null;
+            }
+          });
 
           for (const em of extraMatches) {
             if (!em) continue;
-            if (em.isRemake || em.gameDuration < 270) continue;
+            if (isRemakeMatch(em)) continue;
             if (em.win) {
               winStreak++;
             } else {
@@ -573,19 +627,6 @@ export async function fetchSummonerData(gameName: string, tagLine: string, serve
     const losses = activeSolo?.losses || 0;
     const winRate = wins + losses > 0 ? ((wins / (wins + losses)) * 100).toFixed(1) : '0.0';
 
-    let latestPatch = '16.13.1';
-    try {
-      const versionsRes = await fetch('https://ddragon.leagueoflegends.com/api/versions.json', {
-        signal: AbortSignal.timeout(8000),
-      });
-      if (versionsRes.ok) {
-        const versions = await versionsRes.json();
-        latestPatch = versions[0] || latestPatch;
-      }
-    } catch (e) {
-      console.warn('Failed to fetch ddragon versions, using fallback:', e);
-    }
-
     const lp = activeSolo?.leaguePoints || 0;
     const ladder = calculateLadderStats(activeSolo?.tier || 'UNRANKED', activeSolo?.rank || '', lp, server);
 
@@ -605,7 +646,6 @@ export async function fetchSummonerData(gameName: string, tagLine: string, serve
       leaguePoints: lp,
       ladderRank: ladder.rank,
       ladderPercent: ladder.percent,
-      // Flex details
       flexTier: flexQueue?.tier || 'UNRANKED',
       flexRank: flexQueue?.rank || '',
       flexWins: flexQueue?.wins || 0,
@@ -613,15 +653,13 @@ export async function fetchSummonerData(gameName: string, tagLine: string, serve
       flexLP: flexQueue?.leaguePoints || 0,
       winStreak,
     };
-  } catch (error: any) {
-    if (error.message.includes('not configured')) {
-       // Mock fallback if key is empty
-       throw new Error('API Key is missing');
+  } catch (error: unknown) {
+    if (error instanceof Error && error.message.includes('not configured')) {
+      throw new Error('API Key is missing');
     }
     throw error;
   }
 }
-
 
 // ── Player rank info for match details ──
 export interface PlayerRankInfo {
@@ -634,77 +672,107 @@ export interface PlayerRankInfo {
   flexRank?: string;
 }
 
-// Tier numeric values for averaging
 const TIER_ORDER: Record<string, number> = {
-  'IRON': 0,
-  'BRONZE': 1,
-  'SILVER': 2,
-  'GOLD': 3,
-  'PLATINUM': 4,
-  'EMERALD': 5,
-  'DIAMOND': 6,
-  'MASTER': 7,
-  'GRANDMASTER': 8,
-  'CHALLENGER': 9,
+  IRON: 0,
+  BRONZE: 1,
+  SILVER: 2,
+  GOLD: 3,
+  PLATINUM: 4,
+  EMERALD: 5,
+  DIAMOND: 6,
+  MASTER: 7,
+  GRANDMASTER: 8,
+  CHALLENGER: 9,
 };
 
 const RANK_ORDER: Record<string, number> = {
-  'IV': 0,
-  'III': 1,
-  'II': 2,
-  'I': 3,
+  IV: 0,
+  III: 1,
+  II: 2,
+  I: 3,
 };
 
 const TIER_NAMES = Object.keys(TIER_ORDER);
 const RANK_NAMES = ['IV', 'III', 'II', 'I'];
 
 /**
- * Batch-fetch ranked data for a list of puuids.
- * Calls League V4 in parallel, gracefully handles failures per player.
+ * Batch-fetch ranked data for a list of puuids (with 5-min in-memory cache + concurrency cap).
  */
 export async function fetchParticipantRanks(puuids: string[], server: string): Promise<PlayerRankInfo[]> {
   const { platform } = getRouting(server);
+  const serverKey = server.toUpperCase();
 
-  const results = await Promise.all(
-    puuids.map(async (puuid): Promise<PlayerRankInfo> => {
-      try {
-        const leagueUrl = `https://${platform}.api.riotgames.com/lol/league/v4/entries/by-puuid/${puuid}`;
-        const leagues: LeagueEntry[] = await fetchRiot(leagueUrl);
-        const soloQueue = leagues.find(l => l.queueType === 'RANKED_SOLO_5x5');
-        const flexQueue = leagues.find(l => l.queueType === 'RANKED_FLEX_SR');
-        const best = soloQueue || flexQueue || leagues[0];
-        return {
-          puuid,
-          tier: best?.tier || 'UNRANKED',
-          rank: best?.rank || '',
-          soloTier: soloQueue?.tier || 'UNRANKED',
-          soloRank: soloQueue?.rank || '',
-          flexTier: flexQueue?.tier || 'UNRANKED',
-          flexRank: flexQueue?.rank || '',
-        };
-      } catch {
-        return {
-          puuid,
-          tier: 'UNRANKED',
-          rank: '',
-          soloTier: 'UNRANKED',
-          soloRank: '',
-          flexTier: 'UNRANKED',
-          flexRank: '',
-        };
-      }
-    })
-  );
+  return mapWithConcurrency(puuids, 6, async (puuid): Promise<PlayerRankInfo> => {
+    const cacheKey = `${serverKey}:${puuid}`;
+    const cached = getBoundedCache(rankMemoryCache, cacheKey);
+    if (cached) return cached;
 
-  return results;
+    try {
+      const leagueUrl = `https://${platform}.api.riotgames.com/lol/league/v4/entries/by-puuid/${puuid}`;
+      const leagues = await fetchRiot<LeagueEntry[]>(leagueUrl);
+      const soloQueue = leagues.find((l) => l.queueType === 'RANKED_SOLO_5x5');
+      const flexQueue = leagues.find((l) => l.queueType === 'RANKED_FLEX_SR');
+      const best = soloQueue || flexQueue || leagues[0];
+      const result: PlayerRankInfo = {
+        puuid,
+        tier: best?.tier || 'UNRANKED',
+        rank: best?.rank || '',
+        soloTier: soloQueue?.tier || 'UNRANKED',
+        soloRank: soloQueue?.rank || '',
+        flexTier: flexQueue?.tier || 'UNRANKED',
+        flexRank: flexQueue?.rank || '',
+      };
+      setBoundedCache(rankMemoryCache, cacheKey, result, RANK_CACHE_TTL_MS);
+      return result;
+    } catch {
+      return {
+        puuid,
+        tier: 'UNRANKED',
+        rank: '',
+        soloTier: 'UNRANKED',
+        soloRank: '',
+        flexTier: 'UNRANKED',
+        flexRank: '',
+      };
+    }
+  });
+}
+
+/**
+ * Batch-fetch summoner profileIconId for a list of puuids across all supported servers.
+ */
+export async function fetchSummonerIcons(
+  puuids: string[],
+  server: string
+): Promise<{ puuid: string; profileIconId: number }[]> {
+  const { platform } = getRouting(server);
+  const serverKey = server.toUpperCase();
+
+  return mapWithConcurrency(puuids, 6, async (puuid) => {
+    const cacheKey = `${serverKey}:${puuid}`;
+    const cached = getBoundedCache(iconMemoryCache, cacheKey);
+    if (cached !== null) {
+      return { puuid, profileIconId: cached };
+    }
+
+    try {
+      const url = `https://${platform}.api.riotgames.com/lol/summoner/v4/summoners/by-puuid/${puuid}`;
+      const summoner = await fetchRiot<RiotSummoner>(url);
+      const profileIconId = summoner.profileIconId || 1;
+      setBoundedCache(iconMemoryCache, cacheKey, profileIconId, ICON_CACHE_TTL_MS);
+      return { puuid, profileIconId };
+    } catch {
+      return { puuid, profileIconId: 1 };
+    }
+  });
 }
 
 /**
  * Calculate average rank from a list of PlayerRankInfo.
- * Returns a string like "Emerald 3" or "UNRANKED".
+ * Returns a string like "Emerald III" or "UNRANKED".
  */
 export function calcAverageRank(ranks: PlayerRankInfo[], mode: 'solo' | 'flex' | 'auto' = 'auto'): string {
-  const items = ranks.map(r => {
+  const items = ranks.map((r) => {
     let t = r.tier;
     let rank = r.rank;
     if (mode === 'solo' && r.soloTier) {
@@ -717,7 +785,7 @@ export function calcAverageRank(ranks: PlayerRankInfo[], mode: 'solo' | 'flex' |
     return { tier: t, rank };
   });
 
-  const ranked = items.filter(r => r.tier !== 'UNRANKED' && TIER_ORDER[r.tier] !== undefined);
+  const ranked = items.filter((r) => r.tier !== 'UNRANKED' && TIER_ORDER[r.tier] !== undefined);
   if (ranked.length === 0) return 'UNRANKED';
 
   const totalScore = ranked.reduce((sum, r) => {
@@ -731,89 +799,47 @@ export function calcAverageRank(ranks: PlayerRankInfo[], mode: 'solo' | 'flex' |
   const rankIndex = Math.min(Math.round(avgScore % 4), 3);
 
   const tierName = TIER_NAMES[tierIndex];
-  // Master+ tiers don't have ranks
   if (tierIndex >= 7) return tierName.charAt(0) + tierName.slice(1).toLowerCase();
   return tierName.charAt(0) + tierName.slice(1).toLowerCase() + ' ' + RANK_NAMES[rankIndex];
 }
 
-
-export async function fetchMatchesForPuuid(puuid: string, server: string, start: number, count: number): Promise<EnrichedMatchData[]> {
+export async function fetchMatchesForPuuid(
+  puuid: string,
+  server: string,
+  start: number,
+  count: number
+): Promise<EnrichedMatchData[]> {
   const { matchRegion } = getRouting(server);
-  
-  // 1. Get Match IDs
+
   const matchIdsUrl = `https://${matchRegion}.api.riotgames.com/lol/match/v5/matches/by-puuid/${puuid}/ids?start=${start}&count=${count}`;
-  const matchIds: string[] = await fetchRiot(matchIdsUrl);
+  const matchIds = await fetchRiot<string[]>(matchIdsUrl);
 
-  const matchPromises = matchIds.map(async (matchId) => {
-    try {
-      const matchUrl = `https://${matchRegion}.api.riotgames.com/lol/match/v5/matches/${matchId}`;
-      const matchData: MatchDto = await fetchRiot(matchUrl);
-      const participant = matchData.info.participants.find(p => p.puuid === puuid);
-
-      if (!participant) return null;
-
-      const durationMin = matchData.info.gameDuration / 60;
-      const cs = (participant.totalMinionsKilled || 0) + (participant.neutralMinionsKilled || 0);
-
-      // Calculate team kills for kill participation
-      const teamParticipants = matchData.info.participants.filter(p => p.teamId === participant.teamId);
-      const teamKills = teamParticipants.reduce((sum, p) => sum + p.kills, 0);
-      const killParticipation = teamKills > 0 ? (participant.kills + participant.assists) / teamKills : 0;
-
-      // Calculate MVP
-      const mvpScores = teamParticipants.map(p => ({
-        puuid: p.puuid,
-        score: calcMVPScore(p, teamKills),
-      }));
-      mvpScores.sort((a, b) => b.score - a.score);
-      const isRemake = Boolean(participant.gameEndedInEarlySurrender && matchData.info.gameDuration < 300) || matchData.info.gameDuration < 240;
-      const isMVP = !isRemake && participant.win && mvpScores[0]?.puuid === participant.puuid;
-
-      // Extract all participants
-      const allParticipants = matchData.info.participants.map(p =>
-        extractParticipant(p, matchData.info.gameDuration)
-      );
-
-      return {
-        matchId,
-        championName: participant.championName,
-        champLevel: participant.champLevel || 1,
-        kills: participant.kills,
-        deaths: participant.deaths,
-        assists: participant.assists,
-        win: participant.win,
-        isRemake,
-        damage: participant.totalDamageDealtToChampions,
-        gameDuration: matchData.info.gameDuration,
-        gameCreation: matchData.info.gameCreation,
-        queueId: matchData.info.queueId,
-        queueName: getQueueName(matchData.info.queueId),
-        items: [participant.item0, participant.item1, participant.item2, participant.item3, participant.item4, participant.item5, participant.item6, (participant as any).item7 || 0],
-        cs,
-        csPerMin: durationMin > 0 ? parseFloat((cs / durationMin).toFixed(1)) : 0,
-        visionScore: participant.visionScore || 0,
-        multikill: getMultikillLabel(participant),
-        killParticipation,
-        summoner1Id: participant.summoner1Id,
-        summoner2Id: participant.summoner2Id,
-        primaryRuneId: participant.perks?.styles?.[0]?.selections?.[0]?.perk || 0,
-        subStyleId: participant.perks?.styles?.[1]?.style || 0,
-        isMVP,
-        allParticipants,
-        goldEarned: participant.goldEarned || 0,
-        teamPosition: participant.teamPosition || '',
-      } as EnrichedMatchData;
-    } catch (e) {
-      console.warn(`Failed to fetch match ${matchId}`, e);
-      return null;
-    }
-  });
-
-  const rawMatches = await Promise.all(matchPromises);
+  const rawMatches = await mapWithConcurrency(matchIds, 8, (matchId) =>
+    fetchAndEnrichMatch(matchRegion, matchId, puuid)
+  );
   return rawMatches.filter((m): m is EnrichedMatchData => m !== null);
 }
 
 // ── Leaderboard Data Structure & Fetching ──
+
+interface RawLeagueEntry {
+  puuid?: string;
+  summonerId?: string;
+  summonerName?: string;
+  leaguePoints?: number;
+  wins?: number;
+  losses?: number;
+  hotStreak?: boolean;
+  veteran?: boolean;
+  freshBlood?: boolean;
+  inactive?: boolean;
+  tier?: string;
+  rank?: string;
+}
+
+interface RiotLeagueListResponse {
+  entries?: RawLeagueEntry[];
+}
 
 export interface LeaderboardItem {
   rank: number;
@@ -848,20 +874,20 @@ export interface LeaderboardResult {
 }
 
 const SERVER_TOTAL_SUMMONERS: Record<string, number> = {
-  'EUW': 3081926,
-  'KR': 3820000,
-  'NA': 1650000,
-  'EUNE': 1420000,
-  'ME': 220000,
-  'TW': 1200000,
-  'BR': 1250000,
-  'LAS': 720000,
-  'LAN': 630000,
-  'OCE': 220000,
+  EUW: 3081926,
+  KR: 3820000,
+  NA: 1650000,
+  EUNE: 1420000,
+  ME: 220000,
+  TW: 1200000,
+  BR: 1250000,
+  LAS: 720000,
+  LAN: 630000,
+  OCE: 220000,
 };
 
 /**
- * Fetch top leaderboard players for specified server, tier, and page (100 items per page)
+ * Fetch top leaderboard players for specified server, tier, and page (20 items per page).
  */
 export async function fetchLeaderboard(
   server: string,
@@ -870,56 +896,57 @@ export async function fetchLeaderboard(
 ): Promise<LeaderboardResult> {
   const { region, platform } = getRouting(server);
   const normalizedTier = tierStr.toLowerCase();
+  const pageSize = 20;
+  const startIndex = Math.max(0, (page - 1) * pageSize);
 
-  let rawEntries: any[] = [];
+  let rawEntries: RawLeagueEntry[] = [];
+  let sliceOffset = startIndex;
   let challengerCutoffLP = 0;
-  let challengerCount = 300;
+  let challengerCount = 0;
   let grandmasterCutoffLP = 0;
-  let grandmasterCount = 700;
+  let grandmasterCount = 0;
+  let hasRealApexCutoffs = false;
 
   console.log(`[Leaderboard API] Querying Riot endpoint for server=${server}, tier=${tierStr}, page=${page}`);
 
   if (normalizedTier === 'all') {
-    // Fetch Challenger & Grandmaster for top all tiers
     const chalUrl = `https://${platform}.api.riotgames.com/lol/league/v4/challengerleagues/by-queue/RANKED_SOLO_5x5`;
     const gmUrl = `https://${platform}.api.riotgames.com/lol/league/v4/grandmasterleagues/by-queue/RANKED_SOLO_5x5`;
 
     const [chalData, gmData] = await Promise.all([
-      fetchRiot(chalUrl),
-      fetchRiot(gmUrl),
+      fetchRiot<RiotLeagueListResponse>(chalUrl),
+      fetchRiot<RiotLeagueListResponse>(gmUrl),
     ]);
 
-    const chalEntries = (chalData.entries || []).map((e: any) => ({ ...e, tier: 'CHALLENGER' }));
-    const gmEntries = (gmData.entries || []).map((e: any) => ({ ...e, tier: 'GRANDMASTER' }));
+    const chalEntries: RawLeagueEntry[] = (chalData.entries || []).map((e) => ({ ...e, tier: 'CHALLENGER' }));
+    const gmEntries: RawLeagueEntry[] = (gmData.entries || []).map((e) => ({ ...e, tier: 'GRANDMASTER' }));
 
-    chalEntries.sort((a: any, b: any) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
-    gmEntries.sort((a: any, b: any) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
+    chalEntries.sort((a, b) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
+    gmEntries.sort((a, b) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
 
-    // Combine Challenger & Grandmaster to accurately find rank #300 (Challenger Cutoff) & rank #1000 (Grandmaster Cutoff)
-    const combinedApex = [...chalEntries, ...gmEntries].sort((a: any, b: any) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
+    const combinedApex = [...chalEntries, ...gmEntries].sort(
+      (a, b) => (b.leaguePoints || 0) - (a.leaguePoints || 0)
+    );
 
     challengerCount = chalEntries.length;
-    if (combinedApex.length > 0) {
-      // 全服前 300 名最强王者入榜门槛胜点
-      const chalIndex = Math.min(299, combinedApex.length - 1);
-      challengerCutoffLP = combinedApex[chalIndex].leaguePoints || 2430;
-    }
-
     grandmasterCount = gmEntries.length;
+
     if (combinedApex.length > 0) {
-      // 全服前 1000 名傲世宗师入榜门槛胜点
+      const chalIndex = Math.min(299, combinedApex.length - 1);
+      challengerCutoffLP = combinedApex[chalIndex].leaguePoints || 0;
+
       const gmIndex = Math.min(999, combinedApex.length - 1);
-      grandmasterCutoffLP = combinedApex[gmIndex].leaguePoints || 1795;
+      grandmasterCutoffLP = combinedApex[gmIndex].leaguePoints || 0;
+      hasRealApexCutoffs = challengerCutoffLP > 0 && grandmasterCutoffLP > 0;
     }
 
-    // If page requires items beyond Challenger + GM (e.g. rank > 1000), fetch Master league as well
-    const targetRankEnd = page * 100;
-    let masterEntries: any[] = [];
-    if (targetRankEnd > (chalEntries.length + gmEntries.length)) {
+    const targetRankEnd = page * pageSize;
+    let masterEntries: RawLeagueEntry[] = [];
+    if (targetRankEnd > chalEntries.length + gmEntries.length) {
       const masterUrl = `https://${platform}.api.riotgames.com/lol/league/v4/masterleagues/by-queue/RANKED_SOLO_5x5`;
-      const masterData = await fetchRiot(masterUrl);
-      masterEntries = (masterData.entries || []).map((e: any) => ({ ...e, tier: 'MASTER' }));
-      masterEntries.sort((a: any, b: any) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
+      const masterData = await fetchRiot<RiotLeagueListResponse>(masterUrl);
+      masterEntries = (masterData.entries || []).map((e) => ({ ...e, tier: 'MASTER' }));
+      masterEntries.sort((a, b) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
     }
 
     rawEntries = [...chalEntries, ...gmEntries, ...masterEntries];
@@ -929,34 +956,33 @@ export async function fetchLeaderboard(
     else if (normalizedTier === 'master') endpoint = 'masterleagues';
 
     const url = `https://${platform}.api.riotgames.com/lol/league/v4/${endpoint}/by-queue/RANKED_SOLO_5x5`;
-    const data = await fetchRiot(url);
+    const data = await fetchRiot<RiotLeagueListResponse>(url);
     const tierName = normalizedTier.toUpperCase();
-    rawEntries = (data.entries || []).map((e: any) => ({ ...e, tier: tierName }));
-    rawEntries.sort((a: any, b: any) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
+    rawEntries = (data.entries || []).map((e) => ({ ...e, tier: tierName }));
+    rawEntries.sort((a, b) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
 
     if (normalizedTier === 'challenger') {
       challengerCount = rawEntries.length;
-      if (rawEntries.length > 0) challengerCutoffLP = rawEntries[rawEntries.length - 1].leaguePoints || 2430;
+      if (rawEntries.length > 0) challengerCutoffLP = rawEntries[rawEntries.length - 1].leaguePoints || 0;
     } else if (normalizedTier === 'grandmaster') {
       grandmasterCount = rawEntries.length;
-      if (rawEntries.length > 0) grandmasterCutoffLP = rawEntries[rawEntries.length - 1].leaguePoints || 1795;
+      if (rawEntries.length > 0) grandmasterCutoffLP = rawEntries[rawEntries.length - 1].leaguePoints || 0;
     }
   } else {
     // Non-Apex tier (diamond, emerald, platinum, gold, silver, bronze, iron)
     const upperTier = normalizedTier.toUpperCase();
-    // Calculate Riot API page number (Riot returns ~205 entries per page, our page size is 20)
-    const riotPage = Math.max(1, Math.ceil((page * 20) / 205));
+    const RIOT_ENTRIES_PER_PAGE = 205;
+    const riotPage = Math.max(1, Math.floor(startIndex / RIOT_ENTRIES_PER_PAGE) + 1);
+    sliceOffset = startIndex - (riotPage - 1) * RIOT_ENTRIES_PER_PAGE;
+
     const url = `https://${platform}.api.riotgames.com/lol/league/v4/entries/RANKED_SOLO_5x5/${upperTier}/I?page=${riotPage}`;
-    const data = await fetchRiot(url);
+    const data = await fetchRiot<RawLeagueEntry[]>(url);
     const list = Array.isArray(data) ? data : [];
-    rawEntries = list.map((e: any) => ({ ...e, tier: upperTier, rank: e.rank || 'I' }));
-    rawEntries.sort((a: any, b: any) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
+    rawEntries = list.map((e) => ({ ...e, tier: upperTier, rank: e.rank || 'I' }));
+    rawEntries.sort((a, b) => (b.leaguePoints || 0) - (a.leaguePoints || 0));
   }
 
-  // 20 items per page slice for optimized API rate limits and fast rendering
-  const pageSize = 20;
-  const startIndex = Math.max(0, (page - 1) * pageSize);
-  const targetSlice = rawEntries.slice(startIndex, startIndex + pageSize);
+  const targetSlice = rawEntries.slice(sliceOffset, sliceOffset + pageSize);
 
   // Batch query Riot ID in chunks
   const chunkSize = 10;
@@ -970,7 +996,7 @@ export async function fetchLeaderboard(
 
     const chunk = targetSlice.slice(i, i + chunkSize);
     const chunkResults = await Promise.all(
-      chunk.map(async (entry: any, index: number) => {
+      chunk.map(async (entry, index) => {
         const overallRank = startIndex + i + index + 1;
         let gameName = entry.summonerName || `Player #${overallRank}`;
         let tagLine = server;
@@ -980,18 +1006,23 @@ export async function fetchLeaderboard(
           if (cachedAcc) {
             gameName = cachedAcc.gameName;
             tagLine = cachedAcc.tagLine;
-          } else if (!apiKeyFailed && !entry.puuid.startsWith('mock_') && (!entry.summonerName || entry.summonerName.startsWith('Player #'))) {
+          } else if (
+            !apiKeyFailed &&
+            !entry.puuid.startsWith('mock_') &&
+            (!entry.summonerName || entry.summonerName.startsWith('Player #'))
+          ) {
             try {
               const accUrl = `https://${region}.api.riotgames.com/riot/account/v1/accounts/by-puuid/${entry.puuid}`;
-              const acc: RiotAccount = await fetchRiot(accUrl);
+              const acc = await fetchRiot<RiotAccount>(accUrl);
               if (acc.gameName) {
                 gameName = acc.gameName;
                 tagLine = acc.tagLine;
                 setAccountCache(entry.puuid, acc.gameName, acc.tagLine);
               }
-            } catch (err: any) {
-              if (err?.message?.includes('403') || err?.message?.includes('not configured')) {
-                apiKeyFailed = true; // Stop making subsequent failed API calls
+            } catch (err: unknown) {
+              const msg = err instanceof Error ? err.message : '';
+              if (msg.includes('403') || msg.includes('not configured')) {
+                apiKeyFailed = true;
               }
             }
           }
@@ -1027,26 +1058,36 @@ export async function fetchLeaderboard(
     enriched.push(...chunkResults);
   }
 
-
   const totalServerSummoners = SERVER_TOTAL_SUMMONERS[server.toUpperCase()] || 1500000;
-  const { chalDiff, gmDiff } = updateApexHistory(
-    server,
-    challengerCutoffLP || 2430,
-    grandmasterCutoffLP || 1795
-  );
+
+  // Only mutate apex history when real Challenger & Grandmaster cutoffs were fetched (`tier === 'all'`).
+  // For single-tier views, read existing recorded cutoffs without overwriting history with placeholder values.
+  let chalDiff = 0;
+  let gmDiff = 0;
+  if (hasRealApexCutoffs) {
+    const historyDiff = updateApexHistory(server, challengerCutoffLP, grandmasterCutoffLP);
+    chalDiff = historyDiff.chalDiff;
+    gmDiff = historyDiff.gmDiff;
+  } else {
+    const existing = getApexHistory(server);
+    if (existing) {
+      if (!challengerCutoffLP) challengerCutoffLP = existing.challengerCutoffLP;
+      if (!grandmasterCutoffLP) grandmasterCutoffLP = existing.grandmasterCutoffLP;
+      chalDiff = existing.challengerCutoffLP - existing.prevChallengerCutoffLP;
+      gmDiff = existing.grandmasterCutoffLP - existing.prevGrandmasterCutoffLP;
+    }
+  }
 
   return {
     entries: enriched,
     stats: {
-      challengerCutoffLP: challengerCutoffLP || 2430,
-      challengerCount: challengerCount || 304,
+      challengerCutoffLP,
+      challengerCount,
       challengerLPDiff: chalDiff,
-      grandmasterCutoffLP: grandmasterCutoffLP || 1795,
-      grandmasterCount: grandmasterCount || 754,
+      grandmasterCutoffLP,
+      grandmasterCount,
       grandmasterLPDiff: gmDiff,
       totalServerSummoners,
     },
   };
 }
-
-

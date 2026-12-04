@@ -1,9 +1,9 @@
 'use client';
 
-import { useState, useCallback, useMemo, useEffect } from 'react';
-import { SummonerProfileData, EnrichedMatchData, EnrichedParticipant, PlayerRankInfo } from '@/lib/riot';
-import { cn } from '@/lib/utils';
-import { Bot, Trophy, Swords, Shield, Target, ChevronDown, Eye, Crosshair, Star, Loader2, Users, Download, Crown, ExternalLink } from 'lucide-react';
+import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
+import type { SummonerProfileData, EnrichedMatchData, EnrichedParticipant, PlayerRankInfo } from '@/lib/riot';
+import { cn, isRemakeMatch } from '@/lib/utils';
+import { Bot, Trophy, Swords, Target, ChevronDown, Loader2, Users, Download, Crown, ExternalLink } from 'lucide-react';
 
 import * as htmlToImage from 'html-to-image';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -88,7 +88,14 @@ function getSummonerSpellUrl(spellId: number, patch: string): string {
   return `https://ddragon.leagueoflegends.com/cdn/${patch}/img/spell/${key}.png`;
 }
 
-function getRelativeTime(timestamp: number, t: any): string {
+type MatchHistoryTranslator = ReturnType<typeof useTranslations<'MatchHistory'>>;
+
+function getChampionIconUrl(championName: string, patch: string): string {
+  const normalized = championName === 'FiddleSticks' ? 'Fiddlesticks' : championName;
+  return `https://ddragon.leagueoflegends.com/cdn/${patch}/img/champion/${normalized}.png`;
+}
+
+function getRelativeTime(timestamp: number, t: MatchHistoryTranslator): string {
   const now = Date.now();
   const diff = now - timestamp;
   const minutes = Math.floor(diff / 60000);
@@ -104,8 +111,9 @@ function formatKDA(kills: number, deaths: number, assists: number): string {
   return ((kills + assists) / deaths).toFixed(2);
 }
 
-function isRemakeMatch(match: EnrichedMatchData): boolean {
-  return Boolean(match.isRemake) || match.gameDuration < 270;
+function calcWinRatePercent(wins: number, losses: number): number {
+  const total = wins + losses;
+  return total > 0 ? Math.round((wins / total) * 100) : 0;
 }
 
 function getQueueStyle(queueId: number) {
@@ -118,16 +126,6 @@ function getQueueStyle(queueId: number) {
       return 'text-cyan-400 border-cyan-500/40 bg-cyan-500/10';
     default:
       return 'text-gray-400 border-gray-500/40 bg-gray-500/10';
-  }
-}
-
-function getMultikillStyle(multikill: string) {
-  switch (multikill) {
-    case 'Penta Kill': return 'bg-red-500 text-white shadow-red-500/50';
-    case 'Quadra Kill': return 'bg-orange-500 text-white shadow-orange-500/50';
-    case 'Triple Kill': return 'bg-purple-500 text-white shadow-purple-500/50';
-    case 'Double Kill': return 'bg-blue-500 text-white shadow-blue-500/50';
-    default: return 'bg-gray-500 text-white';
   }
 }
 
@@ -147,11 +145,11 @@ function getTierColor(tier: string): string {
   }
 }
 
-function getTierChineseName(tier: string, t: any): string {
+function getTierChineseName(tier: string, t: MatchHistoryTranslator): string {
   return t(`tiers.${tier.toUpperCase()}`) || t('tiers.UNRANKED');
 }
 
-function getLocalizedAverageRank(averageRank: string, t: any): string {
+function getLocalizedAverageRank(averageRank: string, t: MatchHistoryTranslator): string {
   if (!averageRank || averageRank === 'UNRANKED') return t('tiers.UNRANKED');
   const parts = averageRank.split(' ');
   const tier = parts[0].toUpperCase();
@@ -257,7 +255,9 @@ function MatchDetailPanel({
                   <div className="relative w-8 h-8 rounded-lg overflow-hidden border border-gray-700 shrink-0">
                     <img
                       crossOrigin="anonymous"
-                      src={`https://ddragon.leagueoflegends.com/cdn/${patch}/img/champion/${p.championName}.png`}
+                      loading="lazy"
+                      decoding="async"
+                      src={getChampionIconUrl(p.championName, patch)}
                       alt={p.championName}
                       className="w-full h-full object-cover"
                       onError={(e) => {
@@ -288,7 +288,7 @@ function MatchDetailPanel({
                         {p.playerName || p.championName}
                       </span>
                       {isMe && (
-                        <span className="px-1 py-0.2 rounded bg-cyan-500/20 text-cyan-300 text-[9px] font-mono shrink-0">
+                        <span className="px-1 py-0.5 rounded bg-cyan-500/20 text-cyan-300 text-[9px] font-mono shrink-0">
                           YOU
                         </span>
                       )}
@@ -388,7 +388,7 @@ function MatchDetailPanel({
         "flex items-center px-4 py-2 rounded-t-lg text-sm font-bold gap-4",
         isRemake ? "bg-slate-800/60 text-slate-300" : won ? "bg-blue-900/40 text-blue-300" : "bg-red-900/40 text-red-300"
       )}>
-        <div className="w-[180px] shrink-0">
+        <div className="flex-1 min-w-[175px]">
           <span>{isRemake ? t('remake') : won ? t('victory') : t('defeat')} ({teamLabel})</span>
         </div>
         <div className="flex items-center gap-2 text-xs text-gray-400 font-normal font-mono shrink-0">
@@ -401,7 +401,7 @@ function MatchDetailPanel({
       </div>
       <div className={cn(
         "border-x border-b rounded-b-lg overflow-hidden",
-        won ? "border-blue-900/30" : "border-red-900/30"
+        isRemake ? "border-slate-700/50" : won ? "border-blue-900/30" : "border-red-900/30"
       )}>
         {team.map((p, idx) => {
           const isMe = currentPuuid ? p.puuid === currentPuuid : false;
@@ -432,11 +432,13 @@ function MatchDetailPanel({
               isMe ? (won ? "bg-blue-900/25" : "bg-red-900/25") : "bg-gray-900/50",
               idx < team.length - 1 && "border-b border-gray-800/50"
             )}>
-              <div className="flex items-center gap-2 w-[180px] shrink-0">
+              <div className="flex items-center gap-2 flex-1 min-w-[175px]">
                 <div className="relative w-8 h-8 rounded-md overflow-hidden border border-gray-700 shrink-0">
                   <img
                     crossOrigin="anonymous"
-                    src={`https://ddragon.leagueoflegends.com/cdn/${patch}/img/champion/${p.championName}.png`}
+                    loading="lazy"
+                    decoding="async"
+                    src={getChampionIconUrl(p.championName, patch)}
                     alt={p.championName}
                     className="w-full h-full object-cover"
                     onError={(e) => {
@@ -495,7 +497,7 @@ function MatchDetailPanel({
                 </div>
                 <div className="w-12 text-center shrink-0">
                   <div className="text-xs text-gray-300 font-mono">{p.cs}</div>
-                  <div className="text-[10px] text-gray-550 font-mono">{p.csPerMin}/m</div>
+                  <div className="text-[10px] text-gray-500 font-mono">{p.csPerMin}/m</div>
                 </div>
                 <div className="w-12 text-center text-xs text-gray-400 font-mono shrink-0">
                   {p.visionScore}
@@ -543,14 +545,7 @@ function MatchDetailPanel({
   );
 
   return (
-    <motion.div
-      initial={{ height: 0, opacity: 0 }}
-      animate={{ height: 'auto', opacity: 1 }}
-      exit={{ height: 0, opacity: 0 }}
-      transition={{ duration: 0.3, ease: 'easeInOut' }}
-      className="overflow-hidden"
-    >
-      <div className="px-2 sm:px-4 py-4 space-y-4 bg-gray-950/80 border-t border-gray-800/50">
+    <div className="px-2 sm:px-4 py-4 space-y-4 bg-gray-950/80">
         {rankData && !rankData.loading && effectiveAvgRank !== 'UNRANKED' && (
           <div className="flex flex-wrap items-center justify-between gap-3 py-2 px-4 rounded-xl bg-gray-900/60 border border-gray-800 max-w-xl mx-auto shadow-md">
             <div className="flex items-center gap-2">
@@ -598,13 +593,12 @@ function MatchDetailPanel({
 
         {/* Desktop View: Wide multi-column table */}
         <div className="hidden md:block w-full overflow-x-auto select-none pb-2 scrollbar-thin scrollbar-thumb-gray-800 scrollbar-track-transparent">
-          <div className="min-w-[560px] space-y-4">
+          <div className="min-w-[650px] space-y-4">
             {renderTeamTable(blueTeam, t('blueTeam'), blueWon)}
             {renderTeamTable(redTeam, t('redTeam'), !blueWon)}
           </div>
         </div>
       </div>
-    </motion.div>
   );
 }
 
@@ -669,6 +663,11 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
   }, []);
 
   const [rankCache, setRankCache] = useState<Record<string, MatchRankData>>({});
+  const rankCacheRef = useRef<Record<string, MatchRankData>>({});
+  useEffect(() => {
+    rankCacheRef.current = rankCache;
+  }, [rankCache]);
+
   const [matchRankModes, setMatchRankModes] = useState<Record<string, 'solo' | 'flex'>>({});
   const [showAllTeammates, setShowAllTeammates] = useState(false);
 
@@ -679,7 +678,9 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(profile.recentMatches.length >= 20);
 
+  const profileIdentity = `${profile.puuid || ''}|${profile.gameName}#${profile.tagLine}`;
   const [prevRecentMatches, setPrevRecentMatches] = useState(profile.recentMatches);
+  const [prevProfileIdentity, setPrevProfileIdentity] = useState(profileIdentity);
 
   // Synchronously reset local matches list when summoner changes or Force Refresh completes
   if (profile.recentMatches !== prevRecentMatches) {
@@ -687,6 +688,12 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
     setHasMore(profile.recentMatches.length >= 20);
     setPrevRecentMatches(profile.recentMatches);
     setExpandedMatch(null);
+    if (profileIdentity !== prevProfileIdentity) {
+      setPrevProfileIdentity(profileIdentity);
+      setActiveTab('ALL');
+      setShowAllTeammates(false);
+      setMatchAnalysisResults({});
+    }
   }
 
   const currentPuuid = profile.puuid || profile.recentMatches[0]?.allParticipants.find(p =>
@@ -712,7 +719,11 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
         const data = await res.json();
         const newMatches = data.matches as EnrichedMatchData[];
         if (newMatches && newMatches.length > 0) {
-          setMatches(prev => [...prev, ...newMatches]);
+          setMatches((prev) => {
+            const existingIds = new Set(prev.map((m) => m.matchId));
+            const uniqueNew = newMatches.filter((m) => !existingIds.has(m.matchId));
+            return uniqueNew.length > 0 ? [...prev, ...uniqueNew] : prev;
+          });
           if (newMatches.length < 20) {
             setHasMore(false);
           }
@@ -759,6 +770,7 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
   const summaryStats = useMemo(() => {
     const list = filteredMatches.filter(m => !isRemakeMatch(m));
     const totalGames = list.length;
+    const remakeCount = filteredMatches.length - totalGames;
     if (totalGames === 0) return null;
 
     let wins = 0;
@@ -812,6 +824,7 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
 
     return {
       totalGames,
+      remakeCount,
       wins,
       losses: totalGames - wins,
       winRate,
@@ -915,7 +928,8 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
   }, [teammateStats, showAllTeammates]);
 
   const fetchRanksForMatch = useCallback(async (match: EnrichedMatchData) => {
-    if (rankCache[match.matchId] && !rankCache[match.matchId].loading) return;
+    const existing = rankCacheRef.current[match.matchId];
+    if (existing && !existing.loading) return;
 
     setRankCache(prev => ({
       ...prev,
@@ -958,7 +972,7 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
         [match.matchId]: { ranks: {}, averageRank: '', soloAverageRank: '', flexAverageRank: '', loading: false },
       }));
     }
-  }, [rankCache, server]);
+  }, [server]);
 
   const handleToggleMatch = useCallback((match: EnrichedMatchData) => {
     const isCurrentlyExpanded = expandedMatch === match.matchId;
@@ -966,11 +980,11 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
       setExpandedMatch(null);
     } else {
       setExpandedMatch(match.matchId);
-      if (!rankCache[match.matchId]) {
+      if (!rankCacheRef.current[match.matchId]) {
         fetchRanksForMatch(match);
       }
     }
-  }, [expandedMatch, rankCache, fetchRanksForMatch]);
+  }, [expandedMatch, fetchRanksForMatch]);
 
   return (
     <div className="w-full max-w-7xl mx-auto space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-700 select-none px-1 sm:px-2">
@@ -1012,7 +1026,7 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
           <div className="mt-2 flex flex-wrap justify-center md:justify-start gap-x-4 gap-y-1.5 text-sm text-gray-400">
             <span className="flex items-center gap-1">
               <Trophy className="w-4 h-4 text-yellow-500" />
-              {profile.tier} {profile.rank} {profile.leaguePoints > 0 ? `(${profile.leaguePoints} LP)` : ''}
+              {getTierChineseName(profile.tier, t)} {profile.rank} {profile.leaguePoints > 0 ? `(${profile.leaguePoints} LP)` : ''}
             </span>
             <span className="flex items-center gap-1"><Target className="w-4 h-4 text-blue-400" /> {t('winsLossesShortNoSpace', { wins: profile.wins, losses: profile.losses })}</span>
             <span className="flex items-center gap-1"><Swords className="w-4 h-4 text-red-400" /> {t('winRate')} {profile.winRate}%</span>
@@ -1021,7 +1035,7 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
           {profile.ladderRank && profile.ladderPercent !== 'N/A' && (
             <div className="mt-2 text-xs text-gray-400 font-medium flex items-center justify-center md:justify-start gap-1">
               <span className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse mr-1"></span>
-              <span>{server.toUpperCase()} | {t('ladderRank')} <span className="text-blue-400 font-bold">{profile.ladderRank}</span> ({profile.ladderPercent}% {t('topPercent')})</span>
+              <span>{server.toUpperCase()} | {t('ladderRank')} <span className="text-blue-400 font-bold">{profile.ladderRank}</span> ({profile.ladderPercent} {t('topPercent')})</span>
             </div>
           )}
         </div>
@@ -1047,7 +1061,7 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
                 {profile.leaguePoints > 0 && <span className="text-[10px] text-gray-400 font-normal">({profile.leaguePoints} LP)</span>}
               </div>
               {profile.tier !== 'UNRANKED' ? (
-                <div className="text-[10px] text-gray-450 mt-0.5">
+                <div className="text-[10px] text-gray-400 mt-0.5">
                   {t('winsLosses', { wins: profile.wins, losses: profile.losses, winRate: profile.winRate })}
                 </div>
               ) : (
@@ -1068,8 +1082,8 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
                 {profile.flexLP > 0 && <span className="text-[10px] text-gray-400 font-normal">({profile.flexLP} LP)</span>}
               </div>
               {profile.flexTier !== 'UNRANKED' ? (
-                <div className="text-[10px] text-gray-450 mt-0.5">
-                  {t('winsLosses', { wins: profile.flexWins, losses: profile.flexLosses, winRate: Math.round((profile.flexWins / (profile.flexWins + profile.flexLosses)) * 100) })}
+                <div className="text-[10px] text-gray-400 mt-0.5">
+                  {t('winsLosses', { wins: profile.flexWins, losses: profile.flexLosses, winRate: calcWinRatePercent(profile.flexWins, profile.flexLosses) })}
                 </div>
               ) : (
                 <div className="text-[10px] text-gray-500 mt-0.5">{t("noRankedFlex")}</div>
@@ -1081,25 +1095,25 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
 
       {/* ── Game Mode Tab Filters ── */}
       <div className="grid grid-cols-2 sm:flex border-b border-gray-800 gap-1 pb-px">
-        {[
+        {([
           { id: 'ALL', label: t('tabs.ALL') },
           { id: 'SOLO', label: t('tabs.SOLO') },
           { id: 'FLEX', label: t('tabs.FLEX') },
           { id: 'ARAM', label: t('tabs.ARAM') },
-        ].map(tab => (
+        ] as const).map(tab => (
           <button
             key={tab.id}
             onMouseEnter={() => sound.playHover()}
             onClick={() => {
               sound.playClick();
-              setActiveTab(tab.id as any);
+              setActiveTab(tab.id);
               setExpandedMatch(null);
             }}
             className={cn(
-              "px-5 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-all duration-200",
+              "px-5 py-2.5 text-xs sm:text-sm font-bold border-b-2 whitespace-nowrap transition-all duration-200 cursor-pointer",
               activeTab === tab.id
                 ? "border-blue-500 text-blue-400 bg-blue-500/5"
-                : "border-transparent text-gray-400 hover:text-gray-200 hover:bg-gray-850/40"
+                : "border-transparent text-gray-400 hover:text-gray-200 hover:bg-gray-800/40"
             )}
           >
             {tab.label}
@@ -1133,7 +1147,7 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
                     {profile.leaguePoints > 0 && <span className="text-[10px] text-gray-400 font-normal">({profile.leaguePoints} LP)</span>}
                   </div>
                   {profile.tier !== 'UNRANKED' ? (
-                    <div className="text-[10px] text-gray-450 mt-0.5">
+                    <div className="text-[10px] text-gray-400 mt-0.5">
                       {t('winsLosses', { wins: profile.wins, losses: profile.losses, winRate: profile.winRate })}
                     </div>
                   ) : (
@@ -1154,8 +1168,8 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
                     {profile.flexLP > 0 && <span className="text-[10px] text-gray-400 font-normal">({profile.flexLP} LP)</span>}
                   </div>
                   {profile.flexTier !== 'UNRANKED' ? (
-                    <div className="text-[10px] text-gray-450 mt-0.5">
-                      {t('winsLosses', { wins: profile.flexWins, losses: profile.flexLosses, winRate: Math.round((profile.flexWins / (profile.flexWins + profile.flexLosses)) * 100) })}
+                    <div className="text-[10px] text-gray-400 mt-0.5">
+                      {t('winsLosses', { wins: profile.flexWins, losses: profile.flexLosses, winRate: calcWinRatePercent(profile.flexWins, profile.flexLosses) })}
                     </div>
                   ) : (
                     <div className="text-[10px] text-gray-500 mt-0.5">{t("noRankedFlex")}</div>
@@ -1288,7 +1302,14 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-gray-400 font-bold">{t('matchCountLong', { count: summaryStats.totalGames })}</div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-xs text-gray-400 font-bold">{t('matchCountLong', { count: summaryStats.totalGames })}</span>
+                    {summaryStats.remakeCount > 0 && (
+                      <span className="text-[10px] text-slate-400 bg-slate-800/80 border border-slate-700/60 px-1.5 py-0.5 rounded font-medium">
+                        {t('remakeCount', { count: summaryStats.remakeCount })}
+                      </span>
+                    )}
+                  </div>
                   <div className="text-xs text-gray-300 mt-0.5 whitespace-nowrap">
                     <span className="text-blue-400 font-bold">{summaryStats.wins}{t("win")}</span> / <span className="text-red-400 font-bold">{summaryStats.losses}{t("loss")}</span>
                   </div>
@@ -1318,7 +1339,9 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
                       <div className="flex items-center gap-1.5 min-w-0">
                         <img
                           crossOrigin="anonymous"
-                          src={`https://ddragon.leagueoflegends.com/cdn/${latestPatch}/img/champion/${c.name}.png`}
+                          loading="lazy"
+                          decoding="async"
+                          src={getChampionIconUrl(c.name, latestPatch)}
                           alt={c.name}
                           className="w-4.5 h-4.5 rounded object-cover shrink-0"
                           onError={(e) => {
@@ -1413,10 +1436,10 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
                       isRemake ? "bg-slate-500" : match.win ? "bg-blue-500" : "bg-red-500"
                     )} />
 
-                    <div className="flex flex-1 items-center justify-between gap-3 py-3 pl-4 pr-3 overflow-hidden min-h-[96px]">
-                      <div className="flex items-center gap-4">
-                        {/* 1. Game mode + outcome (w-[100px]) */}
-                        <div className="flex flex-col items-start gap-0.5 w-[100px] shrink-0">
+                    <div className="flex flex-1 items-center justify-between gap-2.5 lg:gap-3 py-3 pl-3.5 lg:pl-4 pr-2.5 lg:pr-3 overflow-hidden min-h-[96px]">
+                      <div className="flex items-center gap-2.5 lg:gap-4 min-w-0">
+                        {/* 1. Game mode + outcome */}
+                        <div className="flex flex-col items-start gap-0.5 w-[90px] lg:w-[100px] shrink-0">
                           <span className={cn(
                             "text-xs font-bold leading-tight",
                             getQueueStyle(match.queueId)
@@ -1438,12 +1461,14 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
                           </div>
                         </div>
 
-                        {/* 2. Champion + Spells + Runes (w-[100px]) */}
-                        <div className="flex items-center gap-1 w-[100px] shrink-0">
+                        {/* 2. Champion + Spells + Runes */}
+                        <div className="flex items-center gap-1 w-[94px] lg:w-[100px] shrink-0">
                           <div className="relative w-11 h-11 rounded-full overflow-hidden border border-gray-700 shrink-0">
                             <img
                               crossOrigin="anonymous"
-                              src={`https://ddragon.leagueoflegends.com/cdn/${latestPatch}/img/champion/${match.championName}.png`}
+                              loading="lazy"
+                              decoding="async"
+                              src={getChampionIconUrl(match.championName, latestPatch)}
                               alt={match.championName}
                               className="w-full h-full object-cover transform scale-110"
                               onError={(e) => {
@@ -1455,18 +1480,22 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
                             </span>
                           </div>
                           <div className="flex flex-col gap-0.5 ml-0.5 shrink-0">
-                            <img crossOrigin="anonymous" src={getSummonerSpellUrl(match.summoner1Id, latestPatch)} alt="" className="w-5 h-5 rounded-sm" />
-                            <img crossOrigin="anonymous" src={getSummonerSpellUrl(match.summoner2Id, latestPatch)} alt="" className="w-5 h-5 rounded-sm" />
+                            <img crossOrigin="anonymous" loading="lazy" decoding="async" src={getSummonerSpellUrl(match.summoner1Id, latestPatch)} alt="" className="w-5 h-5 rounded-sm" />
+                            <img crossOrigin="anonymous" loading="lazy" decoding="async" src={getSummonerSpellUrl(match.summoner2Id, latestPatch)} alt="" className="w-5 h-5 rounded-sm" />
                           </div>
                           <div className="flex flex-col gap-0.5 shrink-0">
                             <img
                               crossOrigin="anonymous"
+                              loading="lazy"
+                              decoding="async"
                               src={getRuneIconUrl(match.primaryRuneId, true)}
                               alt=""
                               className="w-5 h-5 rounded-full bg-gray-900 border border-gray-800"
                             />
                             <img
                               crossOrigin="anonymous"
+                              loading="lazy"
+                              decoding="async"
                               src={getRuneIconUrl(match.subStyleId, false)}
                               alt=""
                               className="w-5 h-5 rounded-full bg-gray-900 border border-gray-800 p-0.5 opacity-80"
@@ -1474,8 +1503,8 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
                           </div>
                         </div>
 
-                        {/* 3. KDA block (w-[110px]) */}
-                        <div className="flex flex-col items-start w-[110px] shrink-0">
+                        {/* 3. KDA block */}
+                        <div className="flex flex-col items-start w-[98px] lg:w-[110px] shrink-0">
                           <span className="text-gray-100 font-bold text-sm tracking-normal font-mono truncate w-full">
                             {match.kills} <span className="text-gray-500 font-normal mx-0.5">/</span> <span className="text-red-400">{match.deaths}</span> <span className="text-gray-500 font-normal mx-0.5">/</span> {match.assists}
                           </span>
@@ -1491,8 +1520,8 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
                           </div>
                         </div>
 
-                        {/* 4. Stats: P/Kill, CS, Rank (w-[100px]) */}
-                        <div className="flex flex-col items-start justify-center w-[100px] border-l border-gray-800/60 pl-3 shrink-0">
+                        {/* 4. Stats: P/Kill, CS */}
+                        <div className="flex flex-col items-start justify-center w-[90px] lg:w-[100px] border-l border-gray-800/60 pl-2.5 lg:pl-3 shrink-0">
                           <span className="text-[10px] text-gray-400 truncate w-full">
                             P/Kill <span className="text-gray-200 font-bold">{kpPercent}%</span>
                           </span>
@@ -1572,12 +1601,7 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
                       <button
                         onClick={(e) => handleAnalyzeMatch(e, match)}
                         disabled={analyzingMatchId === match.matchId}
-                        className={cn(
-                          "w-7 h-7 flex items-center justify-center rounded-md border transition-colors cursor-pointer disabled:opacity-50",
-                          match.win
-                            ? "border-purple-500/30 bg-purple-500/10 text-purple-400 hover:bg-purple-500/20"
-                            : "border-purple-500/30 bg-purple-500/10 text-purple-400 hover:bg-purple-500/20"
-                        )}
+                        className="w-7 h-7 flex items-center justify-center rounded-md border border-purple-500/30 bg-purple-500/10 text-purple-400 hover:bg-purple-500/20 transition-colors cursor-pointer disabled:opacity-50"
                         title={t('aiAnalyzeMatch')}
                       >
                         <Bot className={cn("w-4 h-4", analyzingMatchId === match.matchId && "animate-pulse")} />
@@ -1636,12 +1660,7 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
                           <button
                             onClick={(e) => handleAnalyzeMatch(e, match)}
                             disabled={analyzingMatchId === match.matchId}
-                            className={cn(
-                              "w-6 h-6 flex items-center justify-center rounded border",
-                              match.win
-                                ? "border-purple-500/30 bg-purple-500/10 text-purple-400"
-                                : "border-purple-500/30 bg-purple-500/10 text-purple-400"
-                            )}
+                            className="w-6 h-6 flex items-center justify-center rounded border border-purple-500/30 bg-purple-500/10 text-purple-400"
                             title={t('aiAnalyzeMatch')}
                           >
                             <Bot className={cn("w-3.5 h-3.5", analyzingMatchId === match.matchId && "animate-pulse")} />
@@ -1671,7 +1690,9 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
                           <div className="relative w-12 h-12 rounded-full overflow-hidden border border-gray-700 shrink-0">
                             <img
                               crossOrigin="anonymous"
-                              src={`https://ddragon.leagueoflegends.com/cdn/${latestPatch}/img/champion/${match.championName}.png`}
+                              loading="lazy"
+                              decoding="async"
+                              src={getChampionIconUrl(match.championName, latestPatch)}
                               alt={match.championName}
                               className="w-full h-full object-cover transform scale-110"
                               onError={(e) => {
@@ -1758,54 +1779,62 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
                     </div>
                   </div>
                   {/* Expanded Detail Panel */}
-                  <AnimatePresence>
+                  <AnimatePresence initial={false}>
                     {isExpanded && (
-                      <div className="flex flex-col border-t border-gray-800">
-                        {/* AI Analysis Block */}
-                        {(analyzingMatchId === match.matchId || matchAnalysisResults[match.matchId]) && (
-                          <div className="p-4 bg-gradient-to-r from-purple-900/20 via-purple-900/5 to-transparent">
-                            <div className="flex items-start gap-3">
-                              <div className="p-2 bg-purple-500/10 border border-purple-500/30 rounded-lg shrink-0 mt-0.5 shadow-[0_0_15px_rgba(168,85,247,0.15)]">
-                                <Bot className={cn("w-5 h-5 text-purple-400", analyzingMatchId === match.matchId && "animate-pulse")} />
-                              </div>
-                              <div className="flex-1 min-w-0">
-                                <div className="flex items-center justify-between mb-1.5">
-                                  <h4 className="text-sm font-bold text-purple-300 flex items-center gap-2">
-                                    {t('aiReviewTitle')}
-                                    {analyzingMatchId === match.matchId && (
-                                      <Loader2 className="w-3.5 h-3.5 text-purple-400 animate-spin" />
+                      <motion.div
+                        key={`detail-${match.matchId}`}
+                        initial={{ height: 0, opacity: 0 }}
+                        animate={{ height: 'auto', opacity: 1 }}
+                        exit={{ height: 0, opacity: 0 }}
+                        transition={{ duration: 0.25, ease: 'easeInOut' }}
+                        className="overflow-hidden border-t border-gray-800"
+                      >
+                        <div className="flex flex-col">
+                          {/* AI Analysis Block */}
+                          {(analyzingMatchId === match.matchId || matchAnalysisResults[match.matchId]) && (
+                            <div className="p-4 bg-gradient-to-r from-purple-900/20 via-purple-900/5 to-transparent border-b border-gray-800/60">
+                              <div className="flex items-start gap-3">
+                                <div className="p-2 bg-purple-500/10 border border-purple-500/30 rounded-lg shrink-0 mt-0.5 shadow-[0_0_15px_rgba(168,85,247,0.15)]">
+                                  <Bot className={cn("w-5 h-5 text-purple-400", analyzingMatchId === match.matchId && "animate-pulse")} />
+                                </div>
+                                <div className="flex-1 min-w-0">
+                                  <div className="flex items-center justify-between mb-1.5">
+                                    <h4 className="text-sm font-bold text-purple-300 flex items-center gap-2">
+                                      {t('aiReviewTitle')}
+                                      {analyzingMatchId === match.matchId && (
+                                        <Loader2 className="w-3.5 h-3.5 text-purple-400 animate-spin" />
+                                      )}
+                                    </h4>
+                                    {!(analyzingMatchId === match.matchId) && matchAnalysisResults[match.matchId] && (
+                                      <button
+                                        onClick={() => handleShareReview(match.matchId)}
+                                        className="flex items-center gap-1.5 px-2 py-1 bg-purple-500/20 hover:bg-purple-500/30 text-purple-300 rounded text-xs transition-colors cursor-pointer"
+                                      >
+                                        <Download className="w-3.5 h-3.5" />
+                                        <span>{t('shareReview')}</span>
+                                      </button>
                                     )}
-                                  </h4>
-                                  {!(analyzingMatchId === match.matchId) && matchAnalysisResults[match.matchId] && (
-                                    <button
-                                      onClick={() => handleShareReview(match.matchId)}
-                                      className="flex items-center gap-1.5 px-2 py-1 bg-purple-500/20 hover:bg-purple-500/30 text-purple-300 rounded text-xs transition-colors"
-                                    >
-                                      <Download className="w-3.5 h-3.5" />
-                                      <span>{t('shareReview')}</span>
-                                    </button>
+                                  </div>
+                                  {analyzingMatchId === match.matchId ? (
+                                    <p className="text-sm text-purple-300/70 animate-pulse">{t('analyzingMatch')}</p>
+                                  ) : (
+                                    <p className="text-[13px] text-gray-200 leading-relaxed whitespace-pre-wrap">{matchAnalysisResults[match.matchId]}</p>
                                   )}
                                 </div>
-                                {analyzingMatchId === match.matchId ? (
-                                  <p className="text-sm text-purple-300/70 animate-pulse">{t('analyzingMatch')}</p>
-                                ) : (
-                                  <p className="text-[13px] text-gray-200 leading-relaxed whitespace-pre-wrap">{matchAnalysisResults[match.matchId]}</p>
-                                )}
                               </div>
                             </div>
-                          </div>
-                        )}
-                        <MatchDetailPanel
-                          match={match}
-                          patch={latestPatch}
-                          currentPuuid={currentPuuid}
-                          rankData={matchRankData}
-                          server={server}
-                          rankMode={matchRankModes[match.matchId] || (match.queueId === 440 ? 'flex' : 'solo')}
-                          onToggleRankMode={(mode) => setMatchRankModes(prev => ({ ...prev, [match.matchId]: mode }))}
-                        />
-
-                      </div>
+                          )}
+                          <MatchDetailPanel
+                            match={match}
+                            patch={latestPatch}
+                            currentPuuid={currentPuuid}
+                            rankData={matchRankData}
+                            server={server}
+                            rankMode={matchRankModes[match.matchId] || (match.queueId === 440 ? 'flex' : 'solo')}
+                            onToggleRankMode={(mode) => setMatchRankModes(prev => ({ ...prev, [match.matchId]: mode }))}
+                          />
+                        </div>
+                      </motion.div>
                     )}
                   </AnimatePresence>
                 </div>
@@ -1817,7 +1846,7 @@ export function MatchHistory({ profile, server }: { profile: SummonerProfileData
               <button
                 onClick={handleLoadMore}
                 disabled={isLoadingMore}
-                className="w-full text-center text-xs sm:text-sm font-black py-3 bg-gray-900/60 hover:bg-gray-800/80 border border-gray-850/50 rounded-xl text-blue-400 hover:text-blue-300 transition-all flex items-center justify-center gap-2 mt-3 cursor-pointer shadow-md"
+                className="w-full text-center text-xs sm:text-sm font-black py-3 bg-gray-900/60 hover:bg-gray-800/80 border border-gray-800/60 rounded-xl text-blue-400 hover:text-blue-300 transition-all flex items-center justify-center gap-2 mt-3 cursor-pointer shadow-md disabled:opacity-50"
               >
                 {isLoadingMore ? (
                   <>

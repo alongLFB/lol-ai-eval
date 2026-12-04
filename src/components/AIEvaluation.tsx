@@ -10,17 +10,28 @@ import { SpotlightCard } from './SpotlightCard';
 export function AIEvaluation({ text }: { text: string }) {
   const t = useTranslations('AIEvaluation');
   const locale = useLocale();
+  const safeText = text || '';
 
-  const [displayedText, setDisplayedText] = useState('');
-  const [isTyping, setIsTyping] = useState(true);
+  const [typedCount, setTypedCount] = useState(0);
+  const [trackedText, setTrackedText] = useState(safeText);
   const [isCopied, setIsCopied] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
 
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
 
+  // Reset typed progress synchronously whenever a new verdict arrives
+  if (safeText !== trackedText) {
+    setTrackedText(safeText);
+    setTypedCount(0);
+  }
+
+  const chars = useMemo(() => Array.from(safeText), [safeText]);
+  const displayedText = useMemo(() => chars.slice(0, typedCount).join(''), [chars, typedCount]);
+  const isTyping = typedCount < chars.length;
+
   // Analyze tone from evaluation text
   const tone = useMemo(() => {
-    const lower = text.toLowerCase();
+    const lower = safeText.toLowerCase();
     const roastKeywords = ['菜', '演员', '卧底', '下饭', '红温', '毫无存在感', '送', 'roast', 'clown', 'trash', 'feeding', 'inting', 'disaster'];
     const praiseKeywords = ['神', '带飞', '掌控', '屠杀', '大腿', 'mvp', 'carry', 'god', 'masterclass', 'legendary', 'flawless', 'unstoppable'];
 
@@ -30,7 +41,6 @@ export function AIEvaluation({ text }: { text: string }) {
     if (hasRoast && !hasPraise) {
       return {
         label: t('toneRoast'),
-        color: 'from-rose-500/20 to-red-600/20 text-rose-300 border-rose-500/40',
         badgeColor: 'bg-rose-500/10 text-rose-400 border-rose-500/30',
         glow: 'shadow-[0_0_20px_rgba(244,63,94,0.25)]',
         icon: Flame,
@@ -39,7 +49,6 @@ export function AIEvaluation({ text }: { text: string }) {
     if (hasPraise) {
       return {
         label: t('tonePraise'),
-        color: 'from-amber-500/20 to-yellow-600/20 text-amber-300 border-amber-500/40',
         badgeColor: 'bg-amber-500/10 text-amber-300 border-amber-500/30',
         glow: 'shadow-[0_0_20px_rgba(245,158,11,0.25)]',
         icon: Sparkles,
@@ -47,44 +56,40 @@ export function AIEvaluation({ text }: { text: string }) {
     }
     return {
       label: t('toneNeutral'),
-      color: 'from-cyan-500/20 to-indigo-600/20 text-cyan-300 border-cyan-500/40',
       badgeColor: 'bg-cyan-500/10 text-cyan-300 border-cyan-500/30',
       glow: 'shadow-[0_0_20px_rgba(6,182,212,0.25)]',
       icon: Wand2,
     };
-  }, [text, t]);
+  }, [safeText, t]);
 
-  // Typewriter effect
+  // StrictMode-safe typewriter effect
   useEffect(() => {
-    let i = 0;
-    const chars = Array.from(text);
+    if (chars.length === 0) return;
 
     const timer = setInterval(() => {
-      if (i < chars.length) {
-        const char = chars[i];
-        setDisplayedText((prev) => (i === 0 ? char : prev + char));
-        i++;
-      } else {
-        setIsTyping(false);
-        clearInterval(timer);
-      }
-    }, 25); // 25ms per char
+      setTypedCount((prev) => {
+        if (prev >= chars.length) {
+          clearInterval(timer);
+          return prev;
+        }
+        return prev + 1;
+      });
+    }, 22);
 
     return () => clearInterval(timer);
-  }, [text]);
+  }, [chars]);
 
-  // Clean up speech synthesis on unmount
+  // Cancel any active speech synthesis when verdict changes or component unmounts
   useEffect(() => {
     return () => {
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
     };
-  }, []);
+  }, [safeText]);
 
-  // Web Speech API text-to-speech
   const handleToggleSpeech = () => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    if (typeof window === 'undefined' || !('speechSynthesis' in window) || !safeText) return;
 
     if (isSpeaking) {
       window.speechSynthesis.cancel();
@@ -93,10 +98,9 @@ export function AIEvaluation({ text }: { text: string }) {
     }
 
     window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
+    const utterance = new SpeechSynthesisUtterance(safeText);
     utteranceRef.current = utterance;
 
-    // Pick appropriate language voice
     utterance.lang = locale === 'zh' ? 'zh-CN' : 'en-US';
     utterance.rate = 1.05;
     utterance.pitch = 0.95;
@@ -110,13 +114,16 @@ export function AIEvaluation({ text }: { text: string }) {
   };
 
   const handleCopy = async () => {
+    if (!safeText) return;
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(safeText);
       sound.playSuccess();
       setIsCopied(true);
       setTimeout(() => setIsCopied(false), 2500);
     } catch {}
   };
+
+  if (!safeText) return null;
 
   const ToneIcon = tone.icon;
 
@@ -136,20 +143,20 @@ export function AIEvaluation({ text }: { text: string }) {
 
         {/* Oracle Header */}
         <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4 mb-4 sm:mb-6 border-b border-slate-800/70 pb-3 sm:pb-4">
-          <div className="flex items-center gap-3">
-            <div className="relative flex items-center justify-center w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500/20 via-purple-500/30 to-cyan-500/20 border border-purple-500/40 shadow-inner">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="relative flex items-center justify-center w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500/20 via-purple-500/30 to-cyan-500/20 border border-purple-500/40 shadow-inner shrink-0">
               <Bot className="w-5 h-5 text-purple-300" />
               <div className="absolute -inset-0.5 rounded-xl bg-purple-500/20 blur-sm -z-10 animate-pulse" />
             </div>
 
-            <div>
-              <div className="flex items-center gap-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-lg sm:text-xl font-black tracking-tight bg-clip-text text-transparent bg-gradient-to-r from-purple-300 via-cyan-300 to-indigo-200">
                   {t('title')}
                 </h3>
                 {/* Tone pill */}
                 <span
-                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold border ${tone.badgeColor}`}
+                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold border whitespace-nowrap ${tone.badgeColor}`}
                 >
                   <ToneIcon className="w-3 h-3" />
                   <span>{tone.label}</span>
@@ -163,7 +170,6 @@ export function AIEvaluation({ text }: { text: string }) {
 
           {/* Interactive Tools: TTS + Audio Wave + Copy */}
           <div className="flex items-center gap-2">
-            {/* Live Waveform Indicator (animates while typing or speaking) */}
             {(isTyping || isSpeaking) && (
               <div className="flex items-center gap-0.5 px-2.5 py-1 rounded-full bg-slate-900 border border-slate-800">
                 <span className="w-0.5 h-3 bg-purple-400 rounded-full animate-bounce [animation-delay:0ms]" />
@@ -173,7 +179,6 @@ export function AIEvaluation({ text }: { text: string }) {
               </div>
             )}
 
-            {/* Read Aloud Button */}
             <button
               onClick={handleToggleSpeech}
               onMouseEnter={() => sound.playHover()}
@@ -197,7 +202,6 @@ export function AIEvaluation({ text }: { text: string }) {
               )}
             </button>
 
-            {/* Copy Verdict Button */}
             <button
               onClick={handleCopy}
               onMouseEnter={() => sound.playHover()}

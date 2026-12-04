@@ -16,8 +16,10 @@ export function LanguageSwitcher() {
   const toggleLocale = () => {
     sound.playClick();
     const nextLocale = locale === 'zh' ? 'en' : 'zh';
+    const search = typeof window !== 'undefined' ? window.location.search : '';
+    const targetPath = search ? `${pathname}${search}` : pathname;
     startTransition(() => {
-      router.replace(pathname, { locale: nextLocale });
+      router.replace(targetPath, { locale: nextLocale });
     });
   };
 
@@ -26,7 +28,7 @@ export function LanguageSwitcher() {
       onClick={toggleLocale}
       onMouseEnter={() => sound.playHover()}
       disabled={isPending}
-      className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 bg-slate-900/80 hover:bg-slate-800 text-slate-200 rounded-full font-medium shadow-sm transition-all border border-slate-700/50 backdrop-blur-sm cursor-pointer shrink-0 whitespace-nowrap"
+      className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 bg-slate-900/80 hover:bg-slate-800 text-slate-200 rounded-full font-medium shadow-sm transition-all border border-slate-700/50 backdrop-blur-sm cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-60"
       title={t('switchLanguage')}
     >
       <Languages className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-blue-400 shrink-0" />

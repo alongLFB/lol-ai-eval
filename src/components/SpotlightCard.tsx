@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useRef, useState, useCallback } from 'react';
+import React, { useRef, useState, useCallback, useEffect } from 'react';
 import { cn } from '@/lib/utils';
 import { sound } from '@/lib/sound';
 
@@ -21,25 +21,43 @@ export function SpotlightCard({
   ...props
 }: SpotlightCardProps) {
   const cardRef = useRef<HTMLDivElement | null>(null);
-  const [position, setPosition] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const rafRef = useRef<number | null>(null);
   const [isHovered, setIsHovered] = useState(false);
-  const [transformStyle, setTransformStyle] = useState('');
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+      }
+    };
+  }, []);
 
   const handleMouseMove = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
-      if (!cardRef.current) return;
-      const rect = cardRef.current.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
-      setPosition({ x, y });
+      const el = cardRef.current;
+      if (!el) return;
 
-      if (enableTilt) {
-        const centerX = rect.width / 2;
-        const centerY = rect.height / 2;
-        const rotateX = ((y - centerY) / centerY) * -4;
-        const rotateY = ((x - centerX) / centerX) * 4;
-        setTransformStyle(`perspective(1000px) rotateX(${rotateX}deg) rotateY(${rotateY}deg)`);
-      }
+      const clientX = e.clientX;
+      const clientY = e.clientY;
+
+      if (rafRef.current !== null) return;
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null;
+        const rect = el.getBoundingClientRect();
+        const x = clientX - rect.left;
+        const y = clientY - rect.top;
+
+        el.style.setProperty('--spot-x', `${x}px`);
+        el.style.setProperty('--spot-y', `${y}px`);
+
+        if (enableTilt && rect.width > 0 && rect.height > 0) {
+          const centerX = rect.width / 2;
+          const centerY = rect.height / 2;
+          const rotateX = ((y - centerY) / centerY) * -4;
+          const rotateY = ((x - centerX) / centerX) * 4;
+          el.style.transform = `perspective(1000px) rotateX(${rotateX}deg) rotateY(${rotateY}deg)`;
+        }
+      });
     },
     [enableTilt]
   );
@@ -53,8 +71,12 @@ export function SpotlightCard({
 
   const handleMouseLeave = useCallback(() => {
     setIsHovered(false);
-    if (enableTilt) {
-      setTransformStyle('perspective(1000px) rotateX(0deg) rotateY(0deg)');
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (enableTilt && cardRef.current) {
+      cardRef.current.style.transform = 'perspective(1000px) rotateX(0deg) rotateY(0deg)';
     }
   }, [enableTilt]);
 
@@ -65,7 +87,6 @@ export function SpotlightCard({
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
       style={{
-        transform: transformStyle,
         transition: isHovered ? 'transform 0.1s ease-out' : 'transform 0.5s ease-out',
       }}
       className={cn(
@@ -74,12 +95,12 @@ export function SpotlightCard({
       )}
       {...props}
     >
-      {/* Dynamic Cursor Spotlight Light Source */}
+      {/* Dynamic Cursor Spotlight Light Source (CSS-variable driven, zero re-renders) */}
       <div
         className="pointer-events-none absolute -inset-px rounded-2xl opacity-0 transition-opacity duration-300"
         style={{
           opacity: isHovered ? 1 : 0,
-          background: `radial-gradient(550px circle at ${position.x}px ${position.y}px, ${spotlightColor}, transparent 80%)`,
+          background: `radial-gradient(550px circle at var(--spot-x, 50%) var(--spot-y, 50%), ${spotlightColor}, transparent 80%)`,
         }}
       />
 
@@ -88,7 +109,8 @@ export function SpotlightCard({
         className="pointer-events-none absolute -inset-px rounded-2xl border border-cyan-500/20 opacity-0 transition-opacity duration-300"
         style={{
           opacity: isHovered ? 1 : 0,
-          background: `radial-gradient(280px circle at ${position.x}px ${position.y}px, rgba(56, 189, 248, 0.15), transparent 70%)`,
+          background:
+            'radial-gradient(280px circle at var(--spot-x, 50%) var(--spot-y, 50%), rgba(56, 189, 248, 0.15), transparent 70%)',
           maskImage: 'linear-gradient(black, black) content-box, linear-gradient(black, black)',
           WebkitMaskImage: 'linear-gradient(black, black) content-box, linear-gradient(black, black)',
           maskComposite: 'exclude',
@@ -100,4 +122,3 @@ export function SpotlightCard({
     </div>
   );
 }
-

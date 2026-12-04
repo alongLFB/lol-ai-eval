@@ -13,19 +13,21 @@ export async function POST(req: Request) {
     }
 
     // Limit to 10 puuids max to prevent abuse
-    const limitedPuuids = puuids.slice(0, 10);
+    const limitedPuuids = puuids
+      .filter((p): p is string => typeof p === 'string' && p.length > 0)
+      .slice(0, 10);
 
-    const ranks = await fetchParticipantRanks(limitedPuuids, server);
+    const ranks = await fetchParticipantRanks(limitedPuuids, String(server));
     const averageRank = calcAverageRank(ranks, 'auto');
     const soloAverageRank = calcAverageRank(ranks, 'solo');
     const flexAverageRank = calcAverageRank(ranks, 'flex');
 
     return NextResponse.json({ ranks, averageRank, soloAverageRank, flexAverageRank });
-
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('API /api/match-ranks Error:', error);
-    const message = error.message || 'Failed to fetch rank data / 获取段位数据失败';
-    const status = error.message?.includes('limit exceeded') ? 429 : 500;
+    const errMsg = error instanceof Error ? error.message : '';
+    const message = errMsg || 'Failed to fetch rank data / 获取段位数据失败';
+    const status = errMsg.includes('limit exceeded') ? 429 : 500;
     return NextResponse.json({ error: message }, { status });
   }
 }

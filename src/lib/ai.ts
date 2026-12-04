@@ -1,5 +1,6 @@
 import { OpenAI } from 'openai';
-import { SummonerProfileData } from './riot';
+import type { EnrichedMatchData, SummonerProfileData } from './riot';
+import { isRemakeMatch } from './utils';
 
 const getOpenAIClient = () => {
   return new OpenAI({
@@ -9,15 +10,15 @@ const getOpenAIClient = () => {
 };
 
 export async function generateAIEvaluation(profile: SummonerProfileData, locale: string = 'zh'): Promise<string> {
-  const validMatches = profile.recentMatches.filter(m => !m.isRemake && m.gameDuration >= 270);
+  const validMatches = profile.recentMatches.filter((m) => !isRemakeMatch(m));
   const evalMatches = validMatches.length > 0 ? validMatches : profile.recentMatches;
-  const recentWins = evalMatches.filter(m => m.win).length;
+  const recentWins = evalMatches.filter((m) => m.win).length;
   const recentWinRate = evalMatches.length > 0 ? Math.round((recentWins / evalMatches.length) * 100) : 0;
-  
+
   let totalKills = 0, totalDeaths = 0, totalAssists = 0;
   const champCount: Record<string, number> = {};
-  
-  evalMatches.forEach(m => {
+
+  evalMatches.forEach((m) => {
     totalKills += m.kills;
     totalDeaths += m.deaths;
     totalAssists += m.assists;
@@ -28,11 +29,11 @@ export async function generateAIEvaluation(profile: SummonerProfileData, locale:
   const avgDeaths = evalMatches.length > 0 ? (totalDeaths / evalMatches.length).toFixed(1) : '0.0';
   const avgAssists = evalMatches.length > 0 ? (totalAssists / evalMatches.length).toFixed(1) : '0.0';
   const avgKDA = totalDeaths === 0 ? 'Perfect' : ((totalKills + totalAssists) / totalDeaths).toFixed(2);
-  
+
   const mostPlayedChamps = Object.entries(champCount)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 3)
-    .map(entry => entry[0])
+    .map((entry) => entry[0])
     .join(', ');
 
   const promptZh = `你是一个精通《英雄联盟》的顶级电竞解说，同时也是一个极其毒舌或极其会夸人的段子手。
@@ -44,7 +45,7 @@ export async function generateAIEvaluation(profile: SummonerProfileData, locale:
 - 当前段位: ${profile.tier} ${profile.rank}
 - 整体胜率: ${profile.winRate}%
 
-最近10场表现：
+最近 ${evalMatches.length} 场有效对局表现：
 - 近期胜率: ${recentWinRate}%
 - 平均 K/D/A: ${avgKills} / ${avgDeaths} / ${avgAssists} (场均 KDA: ${avgKDA})
 - 近期绝活英雄: ${mostPlayedChamps}
@@ -60,7 +61,7 @@ Player Info:
 - Current Rank: ${profile.tier} ${profile.rank}
 - Overall Win Rate: ${profile.winRate}%
 
-Last 10 Matches:
+Last ${evalMatches.length} Valid Matches:
 - Recent Win Rate: ${recentWinRate}%
 - Average K/D/A: ${avgKills} / ${avgDeaths} / ${avgAssists} (Avg KDA: ${avgKDA})
 - Most Played Champions: ${mostPlayedChamps}
@@ -69,10 +70,9 @@ Please output ONLY your entertaining evaluation without any extra explanation. B
 
   const prompt = locale === 'en' ? promptEn : promptZh;
 
-  // Use mock response if no API key is set
   if (!process.env.AI_API_KEY) {
-    await new Promise(resolve => setTimeout(resolve, 2000));
-    
+    await new Promise((resolve) => setTimeout(resolve, 600));
+
     if (locale === 'en') {
       if (recentWinRate >= 60) {
         return `Holy smokes! ${profile.gameName} is literally 1v9ing out here! The ${mostPlayedChamps} one-trick has arrived! With a ${avgKDA} KDA, you're treating the enemy jungle like your own backyard! Stop smurfing in ${profile.tier} and go save NA/EU immediately!`;
@@ -98,29 +98,33 @@ Please output ONLY your entertaining evaluation without any extra explanation. B
       model: process.env.AI_MODEL || 'gpt-3.5-turbo',
       messages: [
         { role: 'system', content: locale === 'en' ? 'You are a LoL esports caster and roaster.' : '你是一个LOL电竞解说段子手。' },
-        { role: 'user', content: prompt }
+        { role: 'user', content: prompt },
       ],
       temperature: 0.8,
       max_completion_tokens: 300,
     });
 
-    const fallbackContent = locale === 'en' ? "A void disturbance occurred, evaluation data lost." : "虚空发生了一点扰动，评价数据丢失了。";
+    const fallbackContent = locale === 'en' ? 'A void disturbance occurred, evaluation data lost.' : '虚空发生了一点扰动，评价数据丢失了。';
     const content = response.choices[0]?.message?.content || fallbackContent;
     return content.replace(/\[PLAYER_NAME\]/g, `${profile.gameName}#${profile.tagLine}`);
   } catch (error) {
-    console.error("AI API Error:", error);
-    return locale === 'en' ? "Oops! Piltover's tech had a glitch, the AI caster is on strike right now!" : "糟糕！皮城的技术出了点问题，AI 解说员暂时罢工了，请稍后再试！";
+    console.error('AI API Error:', error);
+    return locale === 'en'
+      ? "Oops! Piltover's tech had a glitch, the AI caster is on strike right now!"
+      : '糟糕！皮城的技术出了点问题，AI 解说员暂时罢工了，请稍后再试！';
   }
 }
 
-export async function generateSingleMatchEvaluation(match: any, locale: string = 'zh'): Promise<string> {
+export async function generateSingleMatchEvaluation(match: EnrichedMatchData, locale: string = 'zh'): Promise<string> {
   const kda = match.deaths === 0 ? 'Perfect' : ((match.kills + match.assists) / match.deaths).toFixed(2);
-  const isRemake = Boolean(match.isRemake) || (typeof match.gameDuration === 'number' && match.gameDuration < 270);
+  const isRemake = isRemakeMatch(match);
   const resultText = isRemake
     ? (locale === 'en' ? 'Remake' : '重开')
     : match.win
       ? (locale === 'en' ? 'Victory' : '胜利')
       : (locale === 'en' ? 'Defeat' : '失败');
+  const durationMin = Math.floor((match.gameDuration || 0) / 60);
+  const kpPercent = Math.round((match.killParticipation || 0) * 100);
 
   const promptZh = `你是一个极其毒舌又极具洞察力的《英雄联盟》顶级赛事教练。
 请根据以下这场单局游戏的数据，进行一段单局赛后复盘。
@@ -143,9 +147,10 @@ export async function generateSingleMatchEvaluation(match: any, locale: string =
 
 玩家本局数据：
 - 英雄：${match.championName}
-- 结果：${resultText}
-- K/D/A：${match.kills} / ${match.deaths} / ${match.assists} (KDA: ${kda})
-- 补刀：${match.cs}
+- 结果：${resultText}（时长：${durationMin} 分钟）
+- K/D/A：${match.kills} / ${match.deaths} / ${match.assists} (KDA: ${kda}，参团率：${kpPercent}%)
+- 补刀：${match.cs}（分均 ${match.csPerMin}）
+- 对英雄伤害：${match.damage}，视野得分：${match.visionScore}
 - 多杀：${match.multikill || '无'}
 - MVP/SVP: ${match.isMVP ? '是' : '否'}
 `;
@@ -171,18 +176,18 @@ You MUST strictly follow this format and include exactly 3 points per section. K
 
 Match Data:
 - Champion: ${match.championName}
-- Result: ${resultText}
-- K/D/A: ${match.kills} / ${match.deaths} / ${match.assists} (KDA: ${kda})
-- Creep Score: ${match.cs}
+- Result: ${resultText} (Duration: ${durationMin}m)
+- K/D/A: ${match.kills} / ${match.deaths} / ${match.assists} (KDA: ${kda}, KP: ${kpPercent}%)
+- Creep Score: ${match.cs} (${match.csPerMin}/min)
+- Damage to Champions: ${match.damage}, Vision Score: ${match.visionScore}
 - Multikill: ${match.multikill || 'None'}
 - MVP/SVP: ${match.isMVP ? 'Yes' : 'No'}
 `;
 
   const prompt = locale === 'en' ? promptEn : promptZh;
 
-  // Use mock response if no API key is set
   if (!process.env.AI_API_KEY) {
-    await new Promise(resolve => setTimeout(resolve, 2000));
+    await new Promise((resolve) => setTimeout(resolve, 600));
     if (locale === 'en') {
       return `🎯 Highlights
 1. You managed to actually pick a champion and load into the game.
@@ -222,16 +227,16 @@ Match Data:
       model: process.env.AI_MODEL || 'gpt-3.5-turbo',
       messages: [
         { role: 'system', content: locale === 'en' ? 'You are a LoL coach and roaster.' : '你是一个LOL硬核教练兼段子手。' },
-        { role: 'user', content: prompt }
+        { role: 'user', content: prompt },
       ],
       temperature: 0.8,
       max_completion_tokens: 800,
     });
 
-    const fallbackContent = locale === 'en' ? "Failed to analyze match." : "无法生成本局复盘。";
+    const fallbackContent = locale === 'en' ? 'Failed to analyze match.' : '无法生成本局复盘。';
     return response.choices[0]?.message?.content || fallbackContent;
   } catch (error) {
-    console.error("AI Match Analysis Error:", error);
-    return locale === 'en' ? "Oops! The AI coach is tilted right now!" : "教练心态崩了，拒绝复盘此局！";
+    console.error('AI Match Analysis Error:', error);
+    return locale === 'en' ? 'Oops! The AI coach is tilted right now!' : '教练心态崩了，拒绝复盘此局！';
   }
 }

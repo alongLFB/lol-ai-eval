@@ -1,7 +1,7 @@
 'use client';
 
-import { useState, useRef, useCallback, useSyncExternalStore } from 'react';
-import { Search, Loader2, Globe, ChevronDown, X, History, Trash2, Clock, Sparkles } from 'lucide-react';
+import { useState, useRef, useCallback, useEffect, useSyncExternalStore } from 'react';
+import { Search, Loader2, Globe, ChevronDown, X, History, Trash2, Clock, Sparkles, AlertCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useTranslations } from 'next-intl';
 import { sound } from '@/lib/sound';
@@ -35,21 +35,13 @@ const PRO_SUMMONERS = [
   { gameName: 'Doublelift', tagLine: 'NA1', server: 'NA', label: 'Doublelift' },
 ];
 
-let cachedHistory: SearchHistoryItem[] = [];
-let cachedRaw: string | null = null;
-
 function getStoredHistory(): SearchHistoryItem[] {
   if (typeof window === 'undefined') return [];
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw === cachedRaw && cachedRaw !== null) {
-      return cachedHistory;
-    }
-    cachedRaw = raw;
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        cachedHistory = parsed;
         return parsed;
       }
     }
@@ -64,7 +56,20 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
   const tNav = useTranslations('Navigation');
   const [input, setInput] = useState(initialValue);
   const [server, setServer] = useState<string>(initialServer);
+  const [prevInitialValue, setPrevInitialValue] = useState(initialValue);
+  const [prevInitialServer, setPrevInitialServer] = useState(initialServer);
   const [isOpen, setIsOpen] = useState(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
+
+  // Sync controlled initial props when URL-driven searches update them
+  if (initialValue !== prevInitialValue) {
+    setPrevInitialValue(initialValue);
+    if (initialValue) setInput(initialValue);
+  }
+  if (initialServer !== prevInitialServer) {
+    setPrevInitialServer(initialServer);
+    if (initialServer) setServer(initialServer);
+  }
 
   const isMounted = useSyncExternalStore(
     emptySubscribe,
@@ -76,6 +81,31 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
 
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  // Close history dropdown when clicking outside or pressing Escape
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const handlePointerDown = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setIsOpen(false);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsOpen(false);
+        inputRef.current?.blur();
+      }
+    };
+
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isOpen]);
 
   const saveToHistory = useCallback((gameName: string, tagLine: string, srv: string) => {
     const cleanGame = gameName.trim();
@@ -108,23 +138,33 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim() || isLoading) return;
+    const trimmed = input.trim();
+    if (!trimmed || isLoading) return;
 
-    const [gameName, tagLine] = input.split('#');
-    if (!gameName || !tagLine) {
-      alert(t('formatError'));
+    const hashIndex = trimmed.lastIndexOf('#');
+    if (hashIndex <= 0 || hashIndex === trimmed.length - 1) {
+      setValidationError(t('formatError'));
       return;
     }
 
+    const gameName = trimmed.slice(0, hashIndex).trim();
+    const tagLine = trimmed.slice(hashIndex + 1).trim();
+    if (!gameName || !tagLine) {
+      setValidationError(t('formatError'));
+      return;
+    }
+
+    setValidationError(null);
     sound.playOracle();
     saveToHistory(gameName, tagLine, server);
     setIsOpen(false);
-    onSearch(gameName.trim(), tagLine.trim(), server);
+    onSearch(gameName, tagLine, server);
   };
 
   const handleSelectHistory = (item: SearchHistoryItem) => {
     if (isLoading) return;
     sound.playClick();
+    setValidationError(null);
     setInput(`${item.gameName}#${item.tagLine}`);
     setServer(item.server);
     saveToHistory(item.gameName, item.tagLine, item.server);
@@ -132,9 +172,10 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
     onSearch(item.gameName, item.tagLine, item.server);
   };
 
-  const handleSelectPro = (pro: typeof PRO_SUMMONERS[0]) => {
+  const handleSelectPro = (pro: (typeof PRO_SUMMONERS)[0]) => {
     if (isLoading) return;
     sound.playClick();
+    setValidationError(null);
     const fullId = `${pro.gameName}#${pro.tagLine}`;
     setInput(fullId);
     setServer(pro.server);
@@ -161,6 +202,7 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
     e.stopPropagation();
     sound.playClick();
     setHistoryList([]);
+    setIsOpen(false);
     try {
       localStorage.removeItem(STORAGE_KEY);
     } catch (err) {
@@ -171,6 +213,7 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
   const handleClear = () => {
     sound.playClick();
     setInput('');
+    setValidationError(null);
     inputRef.current?.focus();
   };
 
@@ -192,7 +235,7 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
   };
 
   return (
-    <div ref={containerRef} className="w-full max-w-3xl mx-auto relative">
+    <div ref={containerRef} className="w-full max-w-3xl mx-auto relative z-30">
       {/* Spotlight Wrapped Search Card */}
       <SpotlightCard
         spotlightColor="rgba(56, 189, 248, 0.15)"
@@ -200,11 +243,11 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
       >
         <form onSubmit={handleSubmit} className="relative flex flex-col sm:flex-row items-center gap-2 sm:gap-0">
           {/* Server Selector */}
-          <div className="flex items-center w-full sm:w-auto pl-3 pr-2 border-b sm:border-b-0 sm:border-r border-slate-700/60 pb-2 sm:pb-0 pt-1 sm:pt-0">
+          <div className="flex items-center w-full sm:w-auto pl-3 pr-2 border-b sm:border-b-0 sm:border-r border-slate-700/60 pb-2 sm:pb-0 pt-1 sm:pt-0 shrink-0">
             <Globe className="w-4 h-4 text-cyan-400 mr-2 shrink-0 animate-pulse" />
             <div className="relative w-full sm:w-auto">
-              <select 
-                value={server} 
+              <select
+                value={server}
                 onChange={(e) => {
                   sound.playClick();
                   setServer(e.target.value);
@@ -236,6 +279,7 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
               }}
               onChange={(e) => {
                 setInput(e.target.value);
+                if (validationError) setValidationError(null);
                 if (historyList.length > 0) setIsOpen(true);
               }}
               placeholder={t('placeholder')}
@@ -263,8 +307,8 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
                     setIsOpen((prev) => !prev);
                   }}
                   className={cn(
-                    "p-1.5 rounded-lg text-slate-400 hover:text-cyan-300 hover:bg-slate-800/80 transition-all cursor-pointer",
-                    isOpen && "text-cyan-400 bg-slate-800"
+                    'p-1.5 rounded-lg text-slate-400 hover:text-cyan-300 hover:bg-slate-800/80 transition-all cursor-pointer',
+                    isOpen && 'text-cyan-400 bg-slate-800'
                   )}
                   title={t('historyTitle')}
                 >
@@ -280,10 +324,10 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
             disabled={isLoading}
             onMouseEnter={() => sound.playHover()}
             className={cn(
-              "w-full sm:w-auto px-6 py-2.5 rounded-xl font-bold text-sm tracking-wide text-white transition-all justify-center cursor-pointer shadow-lg",
-              "bg-gradient-to-r from-cyan-500 via-blue-600 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 hover:shadow-cyan-500/25 flex items-center gap-2",
-              "active:scale-95 duration-150",
-              isLoading && "opacity-70 cursor-not-allowed bg-slate-800 hover:bg-slate-800"
+              'w-full sm:w-auto px-6 py-2.5 rounded-xl font-bold text-sm tracking-wide text-white transition-all justify-center cursor-pointer shadow-lg shrink-0',
+              'bg-gradient-to-r from-cyan-500 via-blue-600 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 hover:shadow-cyan-500/25 flex items-center gap-2',
+              'active:scale-95 duration-150',
+              isLoading && 'opacity-70 cursor-not-allowed bg-slate-800 hover:bg-slate-800'
             )}
           >
             {isLoading ? (
@@ -301,6 +345,14 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
         </form>
       </SpotlightCard>
 
+      {/* Inline Validation Error */}
+      {validationError && (
+        <div className="mt-2.5 flex items-center justify-center gap-1.5 text-xs text-rose-300 bg-rose-950/50 border border-rose-500/40 rounded-xl px-3.5 py-2 animate-in fade-in duration-150">
+          <AlertCircle className="w-3.5 h-3.5 shrink-0 text-rose-400" />
+          <span>{validationError}</span>
+        </div>
+      )}
+
       {/* 1-Click Pro Summoner Quick Selection Chips */}
       <div className="mt-3 flex flex-wrap items-center justify-center gap-2 text-xs">
         <span className="text-slate-400 flex items-center gap-1 font-mono text-[11px] select-none">
@@ -313,7 +365,7 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
             onClick={() => handleSelectPro(pro)}
             onMouseEnter={() => sound.playHover()}
             disabled={isLoading}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900/80 hover:bg-slate-800/90 border border-slate-800 hover:border-cyan-500/40 text-slate-300 hover:text-cyan-300 transition-all cursor-pointer shadow-sm active:scale-95"
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900/80 hover:bg-slate-800/90 border border-slate-800 hover:border-cyan-500/40 text-slate-300 hover:text-cyan-300 transition-all cursor-pointer shadow-sm active:scale-95 disabled:opacity-50"
           >
             <span className="text-[10px] font-mono px-1 rounded bg-slate-800/80 text-cyan-400">
               {pro.server}
@@ -325,7 +377,7 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
 
       {/* Vertical Scrolling Search History Dropdown */}
       {isMounted && isOpen && historyList.length > 0 && (
-        <div className="absolute top-full left-0 right-0 mt-2 z-50 bg-slate-950/95 border border-slate-800/90 rounded-2xl shadow-2xl backdrop-blur-xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+        <div className="absolute top-[calc(100%-1.5rem)] sm:top-[68px] left-0 right-0 mt-2 z-50 bg-slate-950/95 border border-slate-800/90 rounded-2xl shadow-2xl backdrop-blur-xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
           {/* Header */}
           <div className="flex items-center justify-between px-4 py-2.5 bg-slate-900/80 border-b border-slate-800/80">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-300 select-none">
@@ -335,7 +387,7 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
                 {historyList.length}
               </span>
             </div>
-            
+
             <button
               type="button"
               onClick={handleClearAllHistory}
@@ -358,10 +410,10 @@ export function SearchBar({ onSearch, isLoading, initialValue = '', initialServe
               >
                 <div className="flex items-center gap-2.5 min-w-0 pr-3">
                   <Clock className="w-3.5 h-3.5 text-slate-500 group-hover:text-cyan-400 transition-colors shrink-0" />
-                  
+
                   <span
                     className={cn(
-                      "text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border font-mono shrink-0",
+                      'text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border font-mono shrink-0',
                       getServerBadgeStyle(item.server)
                     )}
                   >

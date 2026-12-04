@@ -67,6 +67,7 @@
     "matches": "场",
     "matchCount": "{count}场",
     "matchCountLong": "{count}场比赛",
+    "remakeCount": "{count}场重开",
     "overview": "近期战绩 (最近{count}场)",
     "winRate": "胜率",
     "winsLosses": "{wins}胜 {losses}负 ({winRate}% 胜率)",
@@ -78,7 +79,7 @@
     "killParticipation": "击杀参与率 {rate}%",
     "recentChampions": "最近高频英雄",
     "noRecentChampions": "无英雄数据",
-    "noMatchesFound": "此分类下近 10 场没有相关的比赛记录",
+    "noMatchesFound": "当前已加载的对局中没有该分类的比赛记录",
     "loadingMoreMatches": "正在加载更多历史对局...",
     "loadMoreMatches": "展示更多对局 (+20场)",
     "preferredPositions": "常用位置",
@@ -140,6 +141,7 @@
     "aiAnalyzeMatch": "AI复盘本局",
     "analyzingMatch": "AI正在生成复盘...",
     "aiReviewTitle": "AI 战局复盘",
+    "aiReviewFailed": "生成复盘失败，请稍后重试。",
     "shareReview": "生成复盘长图",
     "winStreak": "连胜"
   },
@@ -201,6 +203,9 @@
     "serverSummonersInfo": "当前有 {total} 名召唤师在召唤师峡谷",
     "clearSearch": "清空搜索内容",
     "viewProfile": "查看战绩",
+    "podiumTitle": "全服巅峰榜 // TOP 3",
+    "viewKingOracle": "🏆 查看王者神谕",
+    "viewOracle": "查看神谕",
     "empty": "暂无该段位排行榜数据"
   },
   "switchLanguage": "切换到英文"

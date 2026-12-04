@@ -1,28 +1,25 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useTranslations, useLocale } from 'next-intl';
 import { useRouter } from 'next/navigation';
 import { LeaderboardItem, LeaderboardStats } from '@/lib/riot';
 import { LeaderboardPodium } from '@/components/LeaderboardPodium';
 import { sound } from '@/lib/sound';
-import { 
-  Trophy, 
-  Flame, 
-  Crown, 
-  Sparkles, 
-  RefreshCw, 
-  Search, 
-  ExternalLink, 
-  Clock, 
-  Loader2, 
+import {
+  Trophy,
+  Crown,
+  RefreshCw,
+  Search,
+  ExternalLink,
+  Clock,
+  Loader2,
   ShieldAlert,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  X
+  X,
 } from 'lucide-react';
-
 
 const SERVERS = [
   { id: 'EUW', label: 'EUW' },
@@ -54,6 +51,7 @@ export default function LeaderboardsPage() {
   const [currentServer, setCurrentServer] = useState('EUW');
   const [currentTier, setCurrentTier] = useState('all');
   const [currentPage, setCurrentPage] = useState(1);
+  const [refreshNonce, setRefreshNonce] = useState(0);
 
   const [entries, setEntries] = useState<LeaderboardItem[]>([]);
   const [stats, setStats] = useState<LeaderboardStats | null>(null);
@@ -64,57 +62,76 @@ export default function LeaderboardsPage() {
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
 
-  const loadLeaderboard = useCallback(async (server: string, tier: string, page: number, force: boolean = false) => {
-    if (force) {
-      setIsRefreshing(true);
-    } else {
-      setIsLoading(true);
-    }
-    setError(null);
-
-    try {
-      const url = `/api/leaderboard?server=${server}&tier=${tier}&page=${page}${force ? '&force=true' : ''}`;
-      const res = await fetch(url, { cache: 'no-store' });
-      const data = await res.json();
-
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to load leaderboard data');
-      }
-
-      setEntries(data.entries || []);
-      if (data.stats) {
-        setStats((prevStats) => {
-          // 只有当全新获取大区统计或拿到真正的王者/宗师门槛数据时才更新，避免切段位时覆盖全服门槛数据
-          if (!prevStats || (data.stats.challengerCutoffLP > 0 && data.stats.challengerCutoffLP !== 1420)) {
-            return data.stats;
-          }
-          return prevStats;
-        });
-      }
-      setLastUpdated(data.lastUpdated || null);
-    } catch (err: any) {
-      console.error('Failed to load leaderboard:', err);
-      setError(err.message || 'Error loading leaderboard data');
-    } finally {
-      setIsLoading(false);
-      setIsRefreshing(false);
-    }
-  }, []);
+  const forceNextRef = useRef(false);
 
   useEffect(() => {
-    loadLeaderboard(currentServer, currentTier, currentPage);
-  }, [currentServer, currentTier, currentPage, loadLeaderboard]);
+    const controller = new AbortController();
+    const force = forceNextRef.current;
+    forceNextRef.current = false;
+
+    const fetchPage = async () => {
+      try {
+        const url = `/api/leaderboard?server=${currentServer}&tier=${currentTier}&page=${currentPage}${force ? '&force=true' : ''}`;
+        const res = await fetch(url, { cache: 'no-store', signal: controller.signal });
+        const data = await res.json();
+
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to load leaderboard data');
+        }
+
+        setEntries(data.entries || []);
+        if (data.stats) {
+          setStats((prevStats) => {
+            if (!prevStats) return data.stats;
+            return {
+              ...prevStats,
+              totalServerSummoners: data.stats.totalServerSummoners || prevStats.totalServerSummoners,
+              challengerCutoffLP: data.stats.challengerCutoffLP > 0 ? data.stats.challengerCutoffLP : prevStats.challengerCutoffLP,
+              challengerCount: data.stats.challengerCount > 0 ? data.stats.challengerCount : prevStats.challengerCount,
+              challengerLPDiff:
+                data.stats.challengerCutoffLP > 0 ? data.stats.challengerLPDiff : prevStats.challengerLPDiff,
+              grandmasterCutoffLP:
+                data.stats.grandmasterCutoffLP > 0 ? data.stats.grandmasterCutoffLP : prevStats.grandmasterCutoffLP,
+              grandmasterCount:
+                data.stats.grandmasterCount > 0 ? data.stats.grandmasterCount : prevStats.grandmasterCount,
+              grandmasterLPDiff:
+                data.stats.grandmasterCutoffLP > 0 ? data.stats.grandmasterLPDiff : prevStats.grandmasterLPDiff,
+            };
+          });
+        }
+        setLastUpdated(data.lastUpdated || null);
+        setError(null);
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        console.error('Failed to load leaderboard:', err);
+        setError(err instanceof Error ? err.message : 'Error loading leaderboard data');
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsLoading(false);
+          setIsRefreshing(false);
+        }
+      }
+    };
+
+    fetchPage();
+
+    return () => controller.abort();
+  }, [currentServer, currentTier, currentPage, refreshNonce]);
 
   const handleServerChange = (server: string) => {
     sound.playClick();
+    setIsLoading(true);
+    setError(null);
     setCurrentServer(server);
     setCurrentPage(1);
     setSearchQuery('');
-    setStats(null); // 切换大区时清空统计，重新拉取新大区的王者/宗师门槛
+    setStats(null);
   };
 
   const handleTierChange = (tier: string) => {
     sound.playClick();
+    setIsLoading(true);
+    setError(null);
     setCurrentTier(tier);
     setCurrentPage(1);
     setSearchQuery('');
@@ -122,19 +139,29 @@ export default function LeaderboardsPage() {
 
   const handlePageChange = (newPage: number) => {
     sound.playClick();
-    if (newPage < 1 || newPage > 10) return;
+    if (newPage < 1 || newPage > 10 || newPage === currentPage) return;
+    setIsLoading(true);
+    setError(null);
     setCurrentPage(newPage);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const handleForceRefresh = useCallback(() => {
+    if (isRefreshing || isLoading) return;
+    sound.playClick();
+    forceNextRef.current = true;
+    setIsRefreshing(true);
+    setError(null);
+    setRefreshNonce((n) => n + 1);
+  }, [isRefreshing, isLoading]);
+
   const handleViewSummoner = (gameName: string, tagLine: string) => {
     sound.playClick();
-    const formatTag = tagLine ? tagLine.replace('#', '') : currentServer;
+    const formatTag = tagLine ? tagLine.replace(/^#/, '') : currentServer;
     const formattedId = `${encodeURIComponent(gameName)}-${encodeURIComponent(formatTag)}`;
     router.push(`/${locale}?summoner=${formattedId}&server=${currentServer}`);
   };
 
-  // Filter entries by search query and enforce 20 items per page
   const filteredEntries = entries
     .filter((item) => {
       if (!searchQuery.trim()) return true;
@@ -160,7 +187,6 @@ export default function LeaderboardsPage() {
       // fallback
     }
 
-    // 大师 (Master)、宗师 (Grandmaster)、王者 (Challenger) 等顶尖段位无小段位区分 (I~IV/1~4)
     const isApexTier = ['master', 'grandmaster', 'challenger'].includes(mainTierKey);
     if (isApexTier || !division) {
       return translated;
@@ -176,7 +202,7 @@ export default function LeaderboardsPage() {
         hour: '2-digit',
         minute: '2-digit',
       })
-    : 'N/A';
+    : null;
 
   const totalSummoners = stats?.totalServerSummoners || 3081926;
   const pageSize = 20;
@@ -186,16 +212,22 @@ export default function LeaderboardsPage() {
   return (
     <div className="min-h-screen text-slate-100 py-6 sm:py-8 px-3 sm:px-6 lg:px-8">
       <div className="max-w-7xl mx-auto space-y-6">
-
-        {/* Top Info Banner (OP.GG style) */}
+        {/* Top Info Banner */}
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center text-xs text-slate-400 gap-2 border-b border-slate-800/60 pb-3">
           <div>
             {t('serverSummonersInfo', { total: totalSummoners.toLocaleString() })}
           </div>
           <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 sm:gap-3 w-full sm:w-auto">
-            <span>{t('notice')}</span>
+            {formattedLastUpdated ? (
+              <span className="inline-flex items-center gap-1.5 text-slate-400 font-mono">
+                <Clock className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                <span>{t('cacheStatus', { time: formattedLastUpdated })}</span>
+              </span>
+            ) : (
+              <span>{t('notice')}</span>
+            )}
             <button
-              onClick={() => loadLeaderboard(currentServer, currentTier, currentPage, true)}
+              onClick={handleForceRefresh}
               disabled={isRefreshing || isLoading}
               className="flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg transition-all text-xs border border-slate-700/50 cursor-pointer disabled:opacity-50"
               title={t('refresh')}
@@ -206,12 +238,10 @@ export default function LeaderboardsPage() {
           </div>
         </div>
 
-        {/* Control Bar (OP.GG Header Bar) */}
+        {/* Control Bar */}
         <div className="flex flex-col lg:flex-row gap-3 items-stretch lg:items-center bg-slate-900/80 p-3.5 sm:p-3 rounded-2xl border border-slate-800 shadow-xl backdrop-blur-md">
-          
           {/* Dropdowns Grid on Mobile */}
-          <div className="grid grid-cols-2 gap-2 w-full lg:w-auto">
-            {/* Server Dropdown */}
+          <div className="grid grid-cols-2 gap-2 w-full lg:w-auto shrink-0">
             <div className="relative">
               <select
                 value={currentServer}
@@ -227,7 +257,6 @@ export default function LeaderboardsPage() {
               <ChevronDown className="w-4 h-4 absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
             </div>
 
-            {/* Tier Dropdown */}
             <div className="relative">
               <select
                 value={currentTier}
@@ -244,19 +273,19 @@ export default function LeaderboardsPage() {
             </div>
           </div>
 
-          {/* Apex Summary Pill (Cutoff LP & Count stats matching OP.GG design) */}
-          <div className="flex-1 flex flex-wrap items-center gap-3 sm:gap-5 px-3.5 py-2 rounded-xl bg-slate-950/60 border border-slate-800 text-xs font-medium">
+          {/* Apex Summary Pill */}
+          <div className="flex-1 flex flex-wrap items-center gap-3 sm:gap-5 px-3.5 py-2 rounded-xl bg-slate-950/60 border border-slate-800 text-xs font-medium min-w-0">
             {/* Challenger */}
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 font-bold text-[11px]">
                 <Trophy className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                 <span>{t('tiers.challenger')}</span>
               </span>
               <span className="font-mono font-bold text-slate-100 text-xs sm:text-sm">
-                {(stats?.challengerCutoffLP || 2430).toLocaleString()} LP
+                {stats?.challengerCutoffLP ? `${stats.challengerCutoffLP.toLocaleString()} LP` : '-- LP'}
               </span>
-              {(() => {
-                const diff = stats?.challengerLPDiff ?? -6;
+              {stats?.challengerCutoffLP ? (() => {
+                const diff = stats.challengerLPDiff ?? 0;
                 const isPositive = diff >= 0;
                 return (
                   <div className="relative group flex items-center">
@@ -269,34 +298,35 @@ export default function LeaderboardsPage() {
                     >
                       {isPositive ? `▲ ${diff}` : `▼ ${Math.abs(diff)}`}
                     </span>
-                    {/* Instant Custom UI Tooltip */}
-                    <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 hidden group-hover:flex flex-col items-center z-50 pointer-events-none transition-all">
+                    <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 hidden group-hover:flex flex-col items-center z-50 pointer-events-none">
                       <div className="bg-slate-900 text-slate-200 text-[11px] font-medium px-2.5 py-1 rounded-lg border border-slate-700 shadow-xl whitespace-nowrap">
                         {t('lpChangeTooltip', { tier: t('tiers.challenger') })}
                       </div>
-                      <div className="w-2 h-2 -mt-1 rotate-45 bg-slate-900 border-r border-b border-slate-700"></div>
+                      <div className="w-2 h-2 -mt-1 rotate-45 bg-slate-900 border-r border-b border-slate-700" />
                     </div>
                   </div>
                 );
-              })()}
-              <span className="text-slate-400 text-xs">
-                {t('summonersCount', { count: (stats?.challengerCount || 304).toLocaleString() })}
-              </span>
+              })() : null}
+              {stats?.challengerCount ? (
+                <span className="text-slate-400 text-xs">
+                  {t('summonersCount', { count: stats.challengerCount.toLocaleString() })}
+                </span>
+              ) : null}
             </div>
 
             <span className="text-slate-800 hidden sm:inline">|</span>
 
             {/* Grandmaster */}
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 font-bold text-[11px]">
                 <Crown className="w-3.5 h-3.5 text-rose-400 shrink-0" />
                 <span>{t('tiers.grandmaster')}</span>
               </span>
               <span className="font-mono font-bold text-slate-100 text-xs sm:text-sm">
-                {(stats?.grandmasterCutoffLP || 1795).toLocaleString()} LP
+                {stats?.grandmasterCutoffLP ? `${stats.grandmasterCutoffLP.toLocaleString()} LP` : '-- LP'}
               </span>
-              {(() => {
-                const diff = stats?.grandmasterLPDiff ?? -10;
+              {stats?.grandmasterCutoffLP ? (() => {
+                const diff = stats.grandmasterLPDiff ?? 0;
                 const isPositive = diff >= 0;
                 return (
                   <div className="relative group flex items-center">
@@ -309,24 +339,25 @@ export default function LeaderboardsPage() {
                     >
                       {isPositive ? `▲ ${diff}` : `▼ ${Math.abs(diff)}`}
                     </span>
-                    {/* Instant Custom UI Tooltip */}
-                    <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 hidden group-hover:flex flex-col items-center z-50 pointer-events-none transition-all">
+                    <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 hidden group-hover:flex flex-col items-center z-50 pointer-events-none">
                       <div className="bg-slate-900 text-slate-200 text-[11px] font-medium px-2.5 py-1 rounded-lg border border-slate-700 shadow-xl whitespace-nowrap">
                         {t('lpChangeTooltip', { tier: t('tiers.grandmaster') })}
                       </div>
-                      <div className="w-2 h-2 -mt-1 rotate-45 bg-slate-900 border-r border-b border-slate-700"></div>
+                      <div className="w-2 h-2 -mt-1 rotate-45 bg-slate-900 border-r border-b border-slate-700" />
                     </div>
                   </div>
                 );
-              })()}
-              <span className="text-slate-400 text-xs">
-                {t('summonersCount', { count: (stats?.grandmasterCount || 741).toLocaleString() })}
-              </span>
+              })() : null}
+              {stats?.grandmasterCount ? (
+                <span className="text-slate-400 text-xs">
+                  {t('summonersCount', { count: stats.grandmasterCount.toLocaleString() })}
+                </span>
+              ) : null}
             </div>
           </div>
 
           {/* Player Search Input */}
-          <div className="relative w-full lg:w-72 flex items-center">
+          <div className="relative w-full lg:w-64 xl:w-72 flex items-center shrink-0">
             <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
             <input
               type="text"
@@ -346,14 +377,15 @@ export default function LeaderboardsPage() {
               </button>
             )}
           </div>
-
         </div>
 
         {/* Loading state */}
         {isLoading && (
           <div className="py-24 flex flex-col items-center justify-center space-y-4">
             <Loader2 className="w-10 h-10 text-blue-500 animate-spin" />
-            <p className="text-slate-400 text-sm font-medium">{t('loadingData', { server: currentServer, tier: t(`tiers.${currentTier}`), page: currentPage })}</p>
+            <p className="text-slate-400 text-sm font-medium">
+              {t('loadingData', { server: currentServer, tier: t(`tiers.${currentTier}`), page: currentPage })}
+            </p>
           </div>
         )}
 
@@ -363,7 +395,7 @@ export default function LeaderboardsPage() {
             <ShieldAlert className="w-10 h-10 text-red-400 mx-auto" />
             <p className="text-red-300 text-sm">{error}</p>
             <button
-              onClick={() => loadLeaderboard(currentServer, currentTier, currentPage, true)}
+              onClick={handleForceRefresh}
               className="px-4 py-2 bg-red-600 hover:bg-red-500 text-white text-xs font-semibold rounded-xl transition-all cursor-pointer"
             >
               {t('retry')}
@@ -374,7 +406,6 @@ export default function LeaderboardsPage() {
         {/* Leaderboard Data */}
         {!isLoading && !error && (
           <div className="space-y-6">
-            
             {/* Top 3 Apex Podium Showcase (Page 1) */}
             {currentPage === 1 && !searchQuery.trim() && entries.length >= 3 && (
               <LeaderboardPodium
@@ -390,14 +421,14 @@ export default function LeaderboardsPage() {
                 <table className="w-full text-left text-xs sm:text-sm">
                   <thead className="bg-slate-950/90 text-slate-400 uppercase tracking-wider text-[11px] border-b border-slate-800">
                     <tr>
-                      <th className="py-4 px-4 text-center w-20">{t('columns.rank')}</th>
+                      <th className="py-4 px-4 text-center w-20 whitespace-nowrap">{t('columns.rank')}</th>
                       <th className="py-4 px-4">{t('columns.summoner')}</th>
-                      <th className="py-4 px-4 text-center">{t('columns.tier')}</th>
-                      <th className="py-4 px-4 text-right">{t('columns.lp')}</th>
-                      <th className="py-4 px-4 text-center">{t('columns.winsLosses')}</th>
-                      <th className="py-4 px-4">{t('columns.winRate')}</th>
-                      <th className="py-4 px-4">{t('columns.status')}</th>
-                      <th className="py-4 px-4 text-center w-28">{t('columns.action')}</th>
+                      <th className="py-4 px-4 text-center whitespace-nowrap">{t('columns.tier')}</th>
+                      <th className="py-4 px-4 text-right whitespace-nowrap">{t('columns.lp')}</th>
+                      <th className="py-4 px-4 text-center whitespace-nowrap">{t('columns.winsLosses')}</th>
+                      <th className="py-4 px-4 whitespace-nowrap">{t('columns.winRate')}</th>
+                      <th className="py-4 px-4 whitespace-nowrap">{t('columns.status')}</th>
+                      <th className="py-4 px-4 text-center w-32 whitespace-nowrap">{t('columns.action')}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
@@ -412,12 +443,13 @@ export default function LeaderboardsPage() {
                         const winRateVal = parseFloat(item.winRate);
                         return (
                           <tr
-                            key={item.rank + item.puuid}
+                            key={`${item.rank}-${item.puuid}`}
+                            onClick={() => handleViewSummoner(item.gameName, item.tagLine)}
                             className="hover:bg-slate-800/40 transition-colors group cursor-pointer"
                             onMouseEnter={() => sound.playHover()}
                           >
                             {/* Rank */}
-                            <td className="py-3.5 px-4 text-center font-black">
+                            <td className="py-3.5 px-4 text-center font-black whitespace-nowrap">
                               {item.rank === 1 && (
                                 <span className="inline-flex items-center justify-center w-7 h-7 rounded-full bg-gradient-to-br from-amber-300 to-yellow-600 text-slate-950 font-black shadow-lg shadow-amber-500/30">
                                   1
@@ -438,38 +470,43 @@ export default function LeaderboardsPage() {
                               )}
                             </td>
 
-                            {/* Summoner ID */}
+                            {/* Summoner ID (left-aligned under header) */}
                             <td className="py-3.5 px-4">
-                              <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 sm:gap-3 w-full sm:w-auto">
-                                <div className="w-8 h-8 rounded-full bg-slate-800 border border-slate-700/80 flex items-center justify-center font-bold text-slate-300 text-xs">
+                              <div className="flex items-center gap-3 min-w-0">
+                                <div className="w-8 h-8 rounded-full bg-slate-800 border border-slate-700/80 flex items-center justify-center font-bold text-slate-300 text-xs shrink-0">
                                   {item.gameName.charAt(0).toUpperCase()}
                                 </div>
-                                <div className="font-bold text-slate-100 group-hover:text-blue-400 transition-colors flex items-center gap-1.5">
-                                  <span>{item.gameName}</span>
-                                  <span className="text-slate-500 text-xs font-normal">#{item.tagLine}</span>
+                                <div className="font-bold text-slate-100 group-hover:text-blue-400 transition-colors flex items-baseline gap-1.5 min-w-0">
+                                  <span className="truncate">{item.gameName}</span>
+                                  <span className="text-slate-500 text-xs font-normal shrink-0">#{item.tagLine}</span>
                                 </div>
                               </div>
                             </td>
 
                             {/* Tier Badge */}
-                            <td className="py-3.5 px-4 text-center">
-                              <span className={`inline-block px-2.5 py-1 rounded-md text-[11px] font-bold border ${
-                                item.tier.startsWith('CHALLENGER') ? 'bg-amber-500/10 border-amber-500/30 text-amber-300' :
-                                item.tier.startsWith('GRANDMASTER') ? 'bg-rose-500/10 border-rose-500/30 text-rose-300' :
-                                item.tier.startsWith('MASTER') ? 'bg-purple-500/10 border-purple-500/30 text-purple-300' :
-                                'bg-slate-800 border-slate-700 text-slate-300'
-                              }`}>
+                            <td className="py-3.5 px-4 text-center whitespace-nowrap">
+                              <span
+                                className={`inline-block px-2.5 py-1 rounded-md text-[11px] font-bold border ${
+                                  item.tier.startsWith('CHALLENGER')
+                                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                                    : item.tier.startsWith('GRANDMASTER')
+                                      ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                                      : item.tier.startsWith('MASTER')
+                                        ? 'bg-purple-500/10 border-purple-500/30 text-purple-300'
+                                        : 'bg-slate-800 border-slate-700 text-slate-300'
+                                }`}
+                              >
                                 {formatTierDisplay(item.tier)}
                               </span>
                             </td>
 
                             {/* LP */}
-                            <td className="py-3.5 px-4 text-right font-mono font-bold text-amber-400">
+                            <td className="py-3.5 px-4 text-right font-mono font-bold text-amber-400 whitespace-nowrap">
                               {item.leaguePoints.toLocaleString()} <span className="text-xs text-amber-500/80">LP</span>
                             </td>
 
                             {/* W / L */}
-                            <td className="py-3.5 px-4 text-center font-mono text-xs">
+                            <td className="py-3.5 px-4 text-center font-mono text-xs whitespace-nowrap">
                               <span className="text-emerald-400 font-semibold">{item.wins}{t('winShort')}</span>
                               <span className="text-slate-600 mx-1">/</span>
                               <span className="text-rose-400 font-semibold">{item.losses}{t('lossShort')}</span>
@@ -500,12 +537,12 @@ export default function LeaderboardsPage() {
                             <td className="py-3.5 px-4">
                               <div className="flex flex-wrap gap-1">
                                 {item.hotStreak && (
-                                  <span className="px-2 py-0.5 rounded bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[10px] font-medium">
+                                  <span className="px-2 py-0.5 rounded bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[10px] font-medium whitespace-nowrap">
                                     {t('statusLabels.hotStreak')}
                                   </span>
                                 )}
                                 {item.veteran && (
-                                  <span className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10px] font-medium">
+                                  <span className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10px] font-medium whitespace-nowrap">
                                     {t('statusLabels.veteran')}
                                   </span>
                                 )}
@@ -513,9 +550,12 @@ export default function LeaderboardsPage() {
                             </td>
 
                             {/* Action Button */}
-                            <td className="py-3.5 px-4 text-center">
+                            <td className="py-3.5 px-4 text-center whitespace-nowrap">
                               <button
-                                onClick={() => handleViewSummoner(item.gameName, item.tagLine)}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleViewSummoner(item.gameName, item.tagLine);
+                                }}
                                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-blue-600 text-slate-300 hover:text-white transition-all text-xs font-medium border border-slate-700/50 cursor-pointer shadow-sm"
                               >
                                 <span>{t('viewProfile')}</span>
@@ -542,10 +582,10 @@ export default function LeaderboardsPage() {
                   const winRateVal = parseFloat(item.winRate);
                   return (
                     <div
-                      key={item.rank + item.puuid}
-                      className="p-4 rounded-2xl bg-slate-900/60 border border-slate-800 space-y-3 backdrop-blur-sm"
+                      key={`${item.rank}-${item.puuid}`}
+                      onClick={() => handleViewSummoner(item.gameName, item.tagLine)}
+                      className="p-4 rounded-2xl bg-slate-900/60 border border-slate-800 space-y-3 backdrop-blur-sm cursor-pointer active:scale-[0.99] transition-transform"
                     >
-                      {/* Top Row: Rank, Player Name, Tier */}
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2.5 min-w-0">
                           <span className="font-mono font-black text-amber-400 text-sm shrink-0">
@@ -556,17 +596,21 @@ export default function LeaderboardsPage() {
                             <span className="text-slate-500 text-xs shrink-0">#{item.tagLine}</span>
                           </div>
                         </div>
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold border shrink-0 ${
-                          item.tier.startsWith('CHALLENGER') ? 'bg-amber-500/10 border-amber-500/30 text-amber-300' :
-                          item.tier.startsWith('GRANDMASTER') ? 'bg-rose-500/10 border-rose-500/30 text-rose-300' :
-                          item.tier.startsWith('MASTER') ? 'bg-purple-500/10 border-purple-500/30 text-purple-300' :
-                          'bg-slate-800 border-slate-700 text-slate-300'
-                        }`}>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold border shrink-0 ${
+                            item.tier.startsWith('CHALLENGER')
+                              ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                              : item.tier.startsWith('GRANDMASTER')
+                                ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                                : item.tier.startsWith('MASTER')
+                                  ? 'bg-purple-500/10 border-purple-500/30 text-purple-300'
+                                  : 'bg-slate-800 border-slate-700 text-slate-300'
+                          }`}
+                        >
                           {formatTierDisplay(item.tier)}
                         </span>
                       </div>
 
-                      {/* Middle Row: LP & Win Rate Bar */}
                       <div className="grid grid-cols-2 gap-3 p-2.5 rounded-xl bg-slate-950/60 border border-slate-800/80 text-xs">
                         <div>
                           <span className="text-slate-400 block text-[10px] uppercase">{t('columns.lp')}</span>
@@ -577,7 +621,9 @@ export default function LeaderboardsPage() {
                         <div>
                           <div className="flex justify-between items-center text-[10px]">
                             <span className="text-slate-400 uppercase">{t('columns.winRate')}</span>
-                            <span className="text-emerald-400 font-semibold">{item.wins}{t('winShort')} / {item.losses}{t('lossShort')}</span>
+                            <span className="text-emerald-400 font-semibold">
+                              {item.wins}{t('winShort')} / {item.losses}{t('lossShort')}
+                            </span>
                           </div>
                           <div className="w-full bg-slate-900 h-1.5 rounded-full overflow-hidden mt-1 border border-slate-800">
                             <div
@@ -588,7 +634,6 @@ export default function LeaderboardsPage() {
                         </div>
                       </div>
 
-                      {/* Bottom Row: Badges & Action */}
                       <div className="flex items-center justify-between pt-1">
                         <div className="flex gap-1.5">
                           {item.hotStreak && (
@@ -603,7 +648,10 @@ export default function LeaderboardsPage() {
                           )}
                         </div>
                         <button
-                          onClick={() => handleViewSummoner(item.gameName, item.tagLine)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleViewSummoner(item.gameName, item.tagLine);
+                          }}
                           className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-all flex items-center gap-1 shadow-md shadow-blue-500/20 cursor-pointer"
                         >
                           <span>{t('viewProfile')}</span>
@@ -616,7 +664,7 @@ export default function LeaderboardsPage() {
               )}
             </div>
 
-            {/* Pagination Controls (OP.GG style bottom bar) */}
+            {/* Pagination Controls */}
             <div className="flex flex-col sm:flex-row items-center justify-between gap-4 py-4 px-2 border-t border-slate-800/80 text-xs text-slate-400">
               <div className="text-center sm:text-left">
                 {t('paginationSummary', { start: startRank, end: endRank, total: totalSummoners.toLocaleString() })}
@@ -655,7 +703,7 @@ export default function LeaderboardsPage() {
                 </button>
               </div>
 
-              {/* Mobile pagination controls (< md) */}
+              {/* Mobile pagination controls */}
               <div className="flex md:hidden items-center justify-between w-full gap-2">
                 <button
                   onClick={() => handlePageChange(currentPage - 1)}
@@ -677,14 +725,10 @@ export default function LeaderboardsPage() {
                   <ChevronRight className="w-4 h-4" />
                 </button>
               </div>
-
             </div>
-
           </div>
         )}
-
       </div>
     </div>
   );
 }
-
